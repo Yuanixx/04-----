@@ -1,0 +1,103 @@
+.m2/
+*.class
+*.log
+hs_err_pid*
+replay_pid*
+
+# Python / ML
+ml/__pycache__/
+ml/**/__pycache__/
+ml/.venv/
+ml/venv/
+ml/*.pyc
+ml/.pytest_cache/
+ml/models/**/__pycache__/
+__pycache__/
+*.pyc
+
+# Node / Frontend
+frontend/node_modules/
+frontend/apps/web/.next/
+frontend/apps/web/.next*/
+frontend/apps/web/out/
+frontend/apps/web/playwright-report/
+frontend/apps/web/test-results/
+tests/reports/
+tests/results/
+frontend/apps/admin/dist/
+frontend/apps/admin/build/
+frontend/package-lock.json
+node_modules/
+.next/
+.turbo/
+*.tsbuildinfo
+frontend/apps/web/next-env.d.ts
+# IDE
+.idea/
+*.iml
+.vscode/
+.settings/
+.project
+.classpath
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+*.DS_Store
+
+# Env
+.env
+.env.local
+.env.*.local
+
+# Docker
+docker/data/
+docker/postgres/
+docker/redis/
+docker/es/
+
+# MinIO local
+minio-data/
+
+# Temp
+.local/
+*.tmp
+*.temp
+logs/
+.gstack/
+.ai/
+.cursor/
+.clinerules
+.superpowers/
+.code-abyss/
+frontend/apps/web/next-local*.log
+demo.html
+
+# Datasets (never commit raw data)
+datasets/
+_hf_cache/
+ml/data/
+ml/models/
+*.parquet
+*.csv.gz
+*.tar.gz
+*.zip
+*.npz
+<DATASETS_DIR>\\
+
+# 编辑器 / 本地工作区
+.obsidian/
+.vscode/
+.idea/
+
+# 构建与调试产物
+*.tsbuildinfo
+docs/site/out/
+docs/site/qa/
+artifacts/screenshots/
+playwright-report/
+test-results/
+*.log
+logs/
