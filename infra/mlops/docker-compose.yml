@@ -1,0 +1,113 @@
+name: recsys-mlops
+
+services:
+  # MLOps 三段式边界：PostgreSQL 保存 MLflow 元数据，MinIO 保存 artifact，
+  # init 容器以幂等 mb --ignore-existing 创建私有桶，最后 MLflow 才接受请求。
+  mlflow-db:
+    image: postgres:16.9-alpine
+    environment:
+      POSTGRES_DB: ${MLOPS_POSTGRES_DB:-mlflow}
+      POSTGRES_USER: ${MLOPS_POSTGRES_USER:-mlflow}
+      POSTGRES_PASSWORD: ${MLOPS_POSTGRES_PASSWORD:-mlflow-local-only}
+    ports:
+      - "${MLOPS_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - mlflow_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  mlflow-minio:
+    # MinIO 已从 Docker Hub 下架，官方镜像只发布在 quay.io；版本固定避免 latest 漂移。
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MLOPS_MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MLOPS_MINIO_ROOT_PASSWORD:-minioadmin-local-only}
+    ports:
+      - "${MLOPS_MINIO_API_PORT:-19000}:9000"
+      - "${MLOPS_MINIO_CONSOLE_PORT:-19001}:9001"
+    volumes:
+      - mlflow_minio_data:/data
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - -f
+        - http://localhost:9000/minio/health/live
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  mlflow-minio-init:
+    image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z
+    depends_on:
+      mlflow-minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MLOPS_MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MLOPS_MINIO_ROOT_PASSWORD:-minioadmin-local-only}
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        mc alias set local http://mlflow-minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"
+        mc mb --ignore-existing local/mlflow-artifacts
+        mc mb --ignore-existing local/recsys-dvc
+        mc anonymous set none local/mlflow-artifacts
+        mc anonymous set none local/recsys-dvc
+    restart: "no"
+
+  mlflow:
+    # 健康检查访问 /health；数据库或 artifact 初始化失败时不启动服务，避免产生
+    # 指向不存在存储的实验记录。端口和凭证均可由环境变量覆盖，默认值仅适合本地开发。
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
+    depends_on:
+      mlflow-db:
+        condition: service_healthy
+      mlflow-minio-init:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: ${MLOPS_MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MLOPS_MINIO_ROOT_PASSWORD:-minioadmin-local-only}
+      AWS_DEFAULT_REGION: us-east-1
+      MLFLOW_S3_ENDPOINT_URL: http://mlflow-minio:9000
+      # MLflow 3.14 会校验包含非默认端口的完整 Host 请求头；保持显式白名单，不关闭请求头保护。
+      MLFLOW_SERVER_ALLOWED_HOSTS: "localhost,localhost:${MLFLOW_PORT:-5000},127.0.0.1,127.0.0.1:${MLFLOW_PORT:-5000},mlflow,mlflow:5000"
+    command:
+      - mlflow
+      - server
+      - --backend-store-uri
+      - postgresql+psycopg2://${MLOPS_POSTGRES_USER:-mlflow}:${MLOPS_POSTGRES_PASSWORD:-mlflow-local-only}@mlflow-db:5432/${MLOPS_POSTGRES_DB:-mlflow}
+      - --artifacts-destination
+      - s3://mlflow-artifacts
+      - --serve-artifacts
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+    ports:
+      - "${MLFLOW_PORT:-5000}:5000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=2)
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  mlflow_postgres_data:
+  mlflow_minio_data:

@@ -1,0 +1,5 @@
+[core]
+    remote = local-minio
+['remote "local-minio"']
+    url = s3://recsys-dvc
+    endpointurl = http://localhost:19000

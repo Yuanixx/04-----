@@ -1,0 +1,136 @@
+# 基础设施一键启动（业务后端为 backend/ts-app，由 npm run build && node dist/main.js 运行）
+# 用法：
+#   cd infra/docker
+#   docker compose up -d postgres redis kafka zookeeper   # 仅基础设施
+#   docker compose up -d --build ml-serving               # 含排序服务
+#
+# 端口约定：基础设施端口见各服务；TS 后端默认 ${TS_APP_PORT:-8082}
+
+services:
+  # PostgreSQL、Redis、ES、MinIO 与媒体文件使用命名卷保存状态；删除对应卷会清空开发数据。
+  postgres:
+    # 固定 pgvector 与 PostgreSQL 版本；迁移脚本会创建 VECTOR(128) 列，标准 PostgreSQL 镜像不包含该扩展。
+    image: pgvector/pgvector:0.8.0-pg16
+    environment:
+      POSTGRES_DB: recsys
+      POSTGRES_USER: recsys
+      POSTGRES_PASSWORD: recsys123
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # schema 由 ts-app 的迁移器（npm run migrate）创建；该挂载只供本地数据库契约核对。
+      - ../../tests/infra/database/verify_database_contract.sql:/opt/recsys/verify-db-contract.sql:ro
+    healthcheck:
+      # 官方入口初始化阶段的临时服务仅开放 Unix 套接字；要求 TCP 可用可避免依赖方在建表结束前启动。
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  elasticsearch:
+    image: elasticsearch:8.12.0
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "127.0.0.1:${ELASTICSEARCH_PORT:-9200}:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      # 单节点无安全认证；集群状态 yellow 即视为可用（green 需要副本，单节点永远不满足）。
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/_cluster/health | grep -q '\"status\":\"yellow\"\\|\"status\":\"green\"'"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  minio:
+    # MinIO 已从 Docker Hub 下架，官方镜像只发布在 quay.io；固定版本避免 latest 漂移破坏 S3 契约。
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address ":9001"
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin123
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc -w 2 127.0.0.1 2181 | grep -q imok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${KAFKA_PORT:-9092}:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # 容器内互访用 kafka:29092；宿主机客户端用 localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:${KAFKA_PORT:-9092}
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+    healthcheck:
+      # 列出内置主题即证明 broker 已注册并接受请求；失败时依赖方不会提前启动。
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server 127.0.0.1:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  ml-serving:
+    # 只暴露容器网络端口 8000；模型卷缺失时健康检查不 ready，后端保留确定性回退。
+    build:
+      context: ../../ml
+      dockerfile: serving/Dockerfile
+    ports:
+      # 宿主机 18000 与 mlops compose 的 mlflow 端口（5000/19000）及后端 8082 不冲突。
+      - "127.0.0.1:${ML_SERVING_PORT:-18000}:8000"
+    environment:
+      MODEL_DIR: /models
+    volumes:
+      # 本地部署模型包；注册、晋级和下载显式进行。缺少模型包时服务保持 not_ready，后端走确定性回退。
+      - ../../ml/models/integration:/models:ro
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  es_data:
+  minio_data:

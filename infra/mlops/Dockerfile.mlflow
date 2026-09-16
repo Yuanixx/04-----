@@ -1,0 +1,8 @@
+FROM ghcr.io/mlflow/mlflow:v3.14.0@sha256:967de3ca34b6a5751718e380a0a383eb0ce1a6f5b484f363bd0da7559117a5f8
+
+# 固定上游 digest 保证服务版本可复现；仅补充 PostgreSQL 元数据驱动和 S3/MinIO
+# artifact 驱动。安装失败应阻止镜像发布，避免启动后在运行时才发现缺少依赖。
+# 上游镜像有意将对象存储驱动保留为可选依赖。
+RUN pip install --no-cache-dir \
+    "boto3>=1.35,<2" \
+    "psycopg2-binary>=2.9,<3"
