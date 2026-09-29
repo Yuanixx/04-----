@@ -1,0 +1,365 @@
+/**
+ * @file note.service.ts
+ * @brief 笔记领域服务：发布、编辑、可见性门禁读取与状态流转。
+ * @description getVisibleNote 对 PRIVATE/PENDING 返回 NOT_FOUND 而非 403（隐藏存在性防枚举），作者本人放行；看他人主页强制走 APPROVED+PUBLIC SQL 过滤。详情投影聚合标签与 UPLOADED 图片；状态变更经事务维护 updated_at。
+ */
+import { Inject, Injectable } from "@nestjs/common";
+import type { Insertable, Kysely } from "kysely";
+import type { Note as NoteTable } from "../../db/db.types";
+import { DB, Db } from "../../db/kysely";
+import { KafkaPublisher } from "../../kafka/kafka-publisher";
+import { BusinessException } from "../../common/exceptions/business-exception";
+import { PageResult } from "../../common/dto/page-result";
+import { springPage, type SpringPage } from "../dto/spring-page";
+import { toNoteListItem, type NoteListItem } from "../dto/note-list-item";
+import type { NoteRow } from "../domain/note";
+import type { NoteImageRow } from "../domain/note-image";
+import { from as noteDetailFrom } from "../dto/note-detail-response";
+import type { NoteDetailResponse } from "../dto/note-detail-response";
+import { NoteImageRepository } from "../repository/note-image.repository";
+import { NoteRepository } from "../repository/note.repository";
+import { NoteTagRepository } from "../repository/note-tag.repository";
+
+const DEFAULT_VISIBILITY = "PUBLIC";
+const DEFAULT_STATUS = "PENDING";
+const MAX_TITLE_LENGTH = 200;
+const MAX_CONTENT_LENGTH = 10_000;
+const MAX_TAG_COUNT = 20;
+const MAX_TAG_LENGTH = 50;
+const MAX_IMAGE_COUNT = 9;
+const MAX_IMAGE_URL_LENGTH = 500;
+const ALLOWED_VISIBILITIES = new Set(["PUBLIC", "PRIVATE", "FOLLOWERS"]);
+const ALLOWED_STATUSES = new Set([
+  "PENDING",
+  "APPROVED",
+  "REJECTED",
+  "DELETED",
+]);
+
+/**
+ * 笔记领域服务（对应 Java NoteService），协调笔记/图片/标签写入、审核任务以及
+ * Kafka 领域事件，并为公开读取执行统一可见性门禁。创建和状态更新在数据库事务内执行，
+ * Kafka 发送为尽力而为通知（无事务型 producer/outbox）。
+ *
+ * 作者身份必须来自上游认证主体；公开调用者对非 APPROVED+PUBLIC 内容统一得到 404，
+ * 避免枚举草稿、私密内容或审核状态。
+ */
+@Injectable()
+export class NoteService {
+  constructor(
+    private readonly noteRepository: NoteRepository,
+    private readonly noteImageRepository: NoteImageRepository,
+    private readonly noteTagRepository: NoteTagRepository,
+    @Inject(DB) private readonly db: Db,
+    private readonly kafkaPublisher: KafkaPublisher,
+  ) {}
+
+  /**
+   * 按主键读取笔记，不执行可见性或权限检查，仅供已建立相应边界的内部链路调用。
+   * @throws BusinessException 不存在时抛出 NOT_FOUND
+   */
+  async getNote(id: number): Promise<NoteRow> {
+    const note = await this.noteRepository.findById(id);
+    if (!note) {
+      throw BusinessException.notFound("Note not found: " + id);
+    }
+    return note;
+  }
+
+  /**
+   * 读取通过可见性门禁的笔记：作者可看自己的任意状态，其他人仅能看 APPROVED+PUBLIC。
+   * 不存在或不可见时均抛 NOT_FOUND，避免资源枚举（不返回 403）。
+   */
+  async getVisibleNote(id: number, viewerId: number | null): Promise<NoteRow> {
+    const note = await this.getNote(id);
+    const owner = viewerId != null && viewerId === note.user_id;
+    if (
+      !owner &&
+      !(note.status === "APPROVED" && note.visibility === "PUBLIC")
+    ) {
+      throw BusinessException.notFound("Note not found: " + id);
+    }
+    return note;
+  }
+
+  /** 在单条笔记可见性校验后查询已上传图片和标签，组装详情 DTO。 */
+  async getVisibleNoteDetail(
+    id: number,
+    viewerId: number | null,
+  ): Promise<NoteDetailResponse> {
+    const note = await this.getVisibleNote(id, viewerId);
+    const images =
+      await this.noteImageRepository.findByNoteIdInAndStatusOrderBySortOrderAsc(
+        [id],
+        "UPLOADED",
+      );
+    const tags = await this.noteTagRepository.findTagsByNoteId(id);
+    return noteDetailFrom(note, images, tags);
+  }
+
+  /** 查询作者全部笔记，不过滤状态或可见性，仅供作者本人或可信内部链路使用。 */
+  async getUserNotes(
+    userId: number,
+    page: number,
+    size: number,
+  ): Promise<SpringPage<NoteListItem>> {
+    const { rows, total } =
+      await this.noteRepository.findByUserIdOrderByCreatedAtDesc(
+        userId,
+        page,
+        size,
+      );
+    return springPage(
+      rows.map((row) => toNoteListItem(row)),
+      total,
+      page,
+      size,
+    );
+  }
+
+  /**
+   * 按查看者决定列表范围；作者看全部，匿名或其他用户仅查询 APPROVED+PUBLIC
+   * （已在数据库查询层过滤，避免先取私密记录再内存过滤）。
+   */
+  async getVisibleUserNotes(
+    userId: number,
+    viewerId: number | null,
+    page: number,
+    size: number,
+  ): Promise<SpringPage<NoteListItem>> {
+    if (viewerId != null && viewerId === userId) {
+      return this.getUserNotes(userId, page, size);
+    }
+    const { rows, total } =
+      await this.noteRepository.findByUserIdAndStatusAndVisibilityOrderByCreatedAtDesc(
+        userId,
+        "APPROVED",
+        "PUBLIC",
+        page,
+        size,
+      );
+    return springPage(
+      rows.map((row) => toNoteListItem(row)),
+      total,
+      page,
+      size,
+    );
+  }
+
+  /**
+   * 在一个数据库事务中写入笔记、标签、图片和审核任务；Kafka 发送在事务提交后
+   * 执行，事务回滚时不会发出事件（与 Java 事务同步语义一致）。
+   *
+   * @throws BusinessException 标题、数量或可见性不符合业务约束时抛出
+   */
+  async createNote(
+    userId: number,
+    title: string,
+    content: string | null,
+    categoryId: number | null,
+    visibility: string | null,
+    tags: Array<string | null> | null,
+    imageMaps: Array<Record<string, string>> | null,
+  ): Promise<NoteRow> {
+    this.validateCreate(title, content, tags, imageMaps, visibility);
+    const now = new Date();
+    const note: Insertable<NoteTable> = {
+      user_id: userId,
+      title: this.sanitizeText(title, MAX_TITLE_LENGTH),
+      content: this.sanitizeText(content, MAX_CONTENT_LENGTH),
+      visibility: this.normalizeVisibility(visibility),
+      status: DEFAULT_STATUS,
+      category_id: categoryId,
+      created_at: now,
+      updated_at: now,
+    };
+    const saved = await this.db.transaction().execute(async (trx) => {
+      const saved = await this.noteRepository.save(note, trx);
+
+      if (tags != null && tags.length > 0) {
+        for (const tag of tags) {
+          const cleanTag = this.sanitizeText(tag, MAX_TAG_LENGTH);
+          if (cleanTag.length === 0) {
+            continue;
+          }
+          await this.noteTagRepository.save(
+            { note_id: saved.id, tag: cleanTag },
+            trx,
+          );
+        }
+      }
+      let sort = 0;
+      if (imageMaps != null && imageMaps.length > 0) {
+        for (const imageMap of imageMaps) {
+          const url = imageMap["url"];
+          if (url == null || url.length === 0) {
+            continue;
+          }
+          let width: number | null = null;
+          let height: number | null = null;
+          try {
+            new URL(url);
+            if (url.length > MAX_IMAGE_URL_LENGTH) {
+              continue;
+            }
+            if (imageMap["width"] != null) {
+              width = NoteService.parseIntStrict(imageMap["width"]);
+            }
+            if (imageMap["height"] != null) {
+              height = NoteService.parseIntStrict(imageMap["height"]);
+            }
+          } catch {
+            continue;
+          }
+          await this.noteImageRepository.save(
+            {
+              note_id: saved.id,
+              url,
+              width,
+              height,
+              sort_order: sort,
+              status: "UPLOADED",
+              created_at: new Date(),
+            },
+            trx,
+          );
+          sort += 1;
+        }
+      }
+      await this.createAuditTask(saved.id, trx);
+      return saved;
+    });
+    await this.publishNoteCreated(saved);
+    await this.publishStatusChanged(saved);
+    return saved;
+  }
+
+  /**
+   * 更新数据库状态并尝试发送状态事件。数据库事务与 Kafka 不原子；
+   * 本方法本身不校验管理员角色。
+   */
+  async updateNoteStatus(id: number, status: string): Promise<void> {
+    const normalizedStatus = this.normalizeStatus(status);
+    const note = await this.getNote(id);
+    const updated = await this.noteRepository.save({
+      ...note,
+      status: normalizedStatus,
+    });
+    await this.publishStatusChanged(updated);
+  }
+
+  /** 分页查询所有 APPROVED 笔记；不附加 PUBLIC 条件，调用方不得直接用于匿名推荐结果。 */
+  async getApprovedNotes(
+    page: number,
+    size: number,
+  ): Promise<PageResult<NoteRow>> {
+    return this.noteRepository.findByStatusOrderByCreatedAtDesc(
+      "APPROVED",
+      page,
+      size,
+    );
+  }
+
+  /** 查询最近 30 条 APPROVED 笔记；同样不附加可见性条件，仅供可信内部链路使用。 */
+  async getTop30ApprovedNotes(): Promise<NoteRow[]> {
+    return this.noteRepository.findTop30ByStatusOrderByCreatedAtDesc(
+      "APPROVED",
+    );
+  }
+
+  /** 在持久化前执行无法完全依赖控制器 DTO 的防御性约束，保护非 HTTP 调用入口。 */
+  private validateCreate(
+    title: string,
+    content: string | null,
+    tags: Array<string | null> | null,
+    images: Array<Record<string, string>> | null,
+    visibility: string | null,
+  ): void {
+    if (title == null || title.trim().length === 0) {
+      throw BusinessException.badRequest("Title required");
+    }
+    if (images != null && images.length > MAX_IMAGE_COUNT) {
+      throw BusinessException.badRequest("Too many images");
+    }
+    if (tags != null && tags.length > MAX_TAG_COUNT) {
+      throw BusinessException.badRequest("Too many tags");
+    }
+    this.normalizeVisibility(visibility);
+  }
+
+  /** 将 null 变为空串、合并空白并截断到数据库字段上限，避免不同入口产生格式差异。 */
+  private sanitizeText(s: string | null, maxLen: number): string {
+    if (s == null) {
+      return "";
+    }
+    const t = s.trim().replace(/\s+/g, " ");
+    return t.length > maxLen ? t.substring(0, maxLen) : t;
+  }
+
+  /** 规范化可见性并拒绝未知枚举值，空值使用公开默认值。 */
+  private normalizeVisibility(v: string | null): string {
+    if (v == null || v.trim().length === 0) {
+      return DEFAULT_VISIBILITY;
+    }
+    const n = v.trim().toUpperCase();
+    if (!ALLOWED_VISIBILITIES.has(n)) {
+      throw BusinessException.badRequest("Invalid visibility");
+    }
+    return n;
+  }
+
+  /** 规范化审核状态；与可见性不同，空状态不具有安全的默认含义，必须拒绝。 */
+  private normalizeStatus(s: string | null): string {
+    if (s == null || s.trim().length === 0) {
+      throw BusinessException.badRequest("Status required");
+    }
+    const n = s.trim().toUpperCase();
+    if (!ALLOWED_STATUSES.has(n)) {
+      throw BusinessException.badRequest("Unsupported status: " + s);
+    }
+    return n;
+  }
+
+  /** 在当前数据库事务中插入审核任务；失败会使笔记、图片和标签一并回滚。 */
+  private async createAuditTask(
+    noteId: number,
+    trx: Kysely<DB>,
+  ): Promise<void> {
+    await trx
+      .insertInto("audit_task")
+      .values({
+        target_type: "NOTE",
+        target_id: noteId,
+        status: DEFAULT_STATUS,
+        queue_level: "NORMAL",
+      })
+      .execute();
+  }
+
+  /** 尽力发送 note_created（对应 Java topic 名与事件结构）。 */
+  private async publishNoteCreated(note: NoteRow): Promise<void> {
+    await this.kafkaPublisher.send("note_created", String(note.id), {
+      noteId: note.id,
+      userId: note.user_id,
+      status: note.status,
+      title: note.title,
+    });
+  }
+
+  /** 尽力发送状态事件，以 noteId 为 key 保持同一笔记在 Kafka 分区内有序。 */
+  private async publishStatusChanged(note: NoteRow): Promise<void> {
+    await this.kafkaPublisher.send("note_status_changed", String(note.id), {
+      noteId: note.id,
+      userId: note.user_id,
+      status: note.status,
+    });
+  }
+
+  /** 严格整数解析（对应 Java Integer.parseInt 的失败语义：解析失败跳过该图片）。 */
+  private static parseIntStrict(s: string): number {
+    if (!/^[+-]?\d+$/.test(s)) {
+      throw new TypeError("Not an integer: " + s);
+    }
+    return Number(s);
+  }
+}

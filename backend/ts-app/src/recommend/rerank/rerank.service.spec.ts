@@ -1,0 +1,143 @@
+import { describe, expect, it, vi } from "vitest";
+import type { RedisClient } from "../../redis/redis.provider";
+import { RecommendationConfigService } from "../config/recommendation-config.service";
+import type { NoteEntity } from "../repository/note.repository";
+import { NoteRepository } from "../repository/note.repository";
+import { NoteTagRepository } from "../repository/note-tag.repository";
+import type { RankedNote } from "../ranking/ranking.service";
+import { RerankService } from "./rerank.service";
+
+/**
+ * 重排最终安全边界与运营插针测试。模拟 Redis 用户画像、数据库笔记快照和运行时配置，
+ * 验证不可见内容必被过滤，运营位只插入真实可推荐且未重复的笔记（对应 Java RerankServiceTest）。
+ */
+describe("RerankServiceTest", () => {
+  // 共享夹具：Redis 画像默认空、配置恒返默认值；各用例按需覆写 mock 返回值。
+  const redis = {
+    smembers: vi.fn(async () => []),
+    hget: vi.fn(async () => null),
+    lrange: vi.fn(async () => []),
+  } as unknown as RedisClient;
+  const findAllById = vi.fn();
+  const findById = vi.fn();
+  const noteRepository = {
+    findAllById,
+    findById,
+  } as unknown as NoteRepository;
+  const noteTagRepository = {
+    findByNoteIdIn: vi.fn(async () => []),
+  } as unknown as NoteTagRepository;
+  const getDouble = vi.fn(
+    async (_s: string, _k: string, defaultValue: number) => defaultValue,
+  );
+  const getInt = vi.fn(
+    async (_s: string, _k: string, defaultValue: number) => defaultValue,
+  );
+  const getLongList = vi.fn(async (): Promise<number[]> => []);
+  const runtimeConfig = {
+    getDouble,
+    getInt,
+    getLongList,
+  } as unknown as RecommendationConfigService;
+
+  /** 每个用例新建服务实例，避免 mock 状态互相污染。 */
+  function createService(): RerankService {
+    return new RerankService(
+      redis,
+      noteRepository,
+      noteTagRepository,
+      runtimeConfig,
+    );
+  }
+
+  // 测试点：rerank 在终局边界应过滤 PENDING/REJECTED/PRIVATE 笔记。
+  // 预置：四条候选对应 APPROVED/PENDING/APPROVED+PRIVATE/REJECTED 四种状态；
+  // 步骤：rerank 后检查存活列表；
+  // 预期：仅 APPROVED+PUBLIC 的笔记 1 存活——即使通过精排也被资格门禁拦下。
+  it("filtersPendingRejectedAndPrivateNotesAtTheFinalBoundary", async () => {
+    findAllById.mockResolvedValue([
+      note(1, "APPROVED", "PUBLIC"),
+      note(2, "PENDING", "PUBLIC"),
+      note(3, "APPROVED", "PRIVATE"),
+      note(4, "REJECTED", "PUBLIC"),
+    ]);
+    const ranked: RankedNote[] = [1, 2, 3, 4].map((id) => rankedNote(id));
+
+    const result = await createService().rerank(ranked, 9, "session", 20);
+
+    // 仅 APPROVED+PUBLIC 的笔记 1 存活，其余三条被资格门禁拦下。
+    expect(result.map((r) => r.noteId)).toEqual([1]);
+  });
+
+  // 测试点：运营置顶应只插入真实存在且可推荐的笔记，且不与自然结果重复。
+  // 预置：12 条自然候选 + 置顶 99 真实存在（APPROVED+PUBLIC）；
+  // 步骤：rerank 后检查 99 的出现次数与元标记；
+  // 预期：恰好出现一次且 meta={pinned:true}，便于前端识别运营位。
+  it("insertsOnlyExistingPublicApprovedPinsWithoutDuplicates", async () => {
+    findAllById.mockResolvedValue(
+      Array.from({ length: 12 }, (_, i) => note(i + 1, "APPROVED", "PUBLIC")),
+    );
+    // 运营位 99 在数据库中真实存在且可推荐；置顶列表来自运行时配置。
+    findById.mockResolvedValue(note(99, "APPROVED", "PUBLIC"));
+    getLongList.mockResolvedValue([99]);
+    const ranked: RankedNote[] = Array.from({ length: 12 }, (_, i) =>
+      rankedNote(i + 1),
+    );
+
+    const result = await createService().rerank(ranked, 9, "session", 20);
+
+    // 置顶笔记恰好出现一次且带 pinned 元标记，便于前端识别运营位。
+    expect(result.filter((r) => r.noteId === 99)).toHaveLength(1);
+    expect(result.filter((r) => r.noteId === 99)[0].meta).toEqual({
+      pinned: true,
+    });
+  });
+
+  // 测试点：批量标签加载应喂给 MMR 多样性选择，使异标签候选提前。
+  // 预置：笔记 1/2 共享标签 ai、笔记 3 标签 music，分数随 ID 递减；
+  // 步骤：rerank 后检查标签查询方式与选择顺序；
+  // 预期：findByNoteIdIn 以 [1,2,3] 一次 IN 查询取回（非逐条）、
+  // 选择顺序为 1→3→2（第 2 步 note3 与已选集合杰卡德相似度为 0）。
+  it("batchedTagLoadingFeedsMmrDiversification", async () => {
+    // 笔记 1/2 共享标签 ai，笔记 3 标签 music；MMR 应把不同标签的 3 提前到 2 之前。
+    findAllById.mockResolvedValue([
+      note(1, "APPROVED", "PUBLIC"),
+      note(2, "APPROVED", "PUBLIC"),
+      note(3, "APPROVED", "PUBLIC"),
+    ]);
+    noteTagRepository.findByNoteIdIn.mockResolvedValue([
+      { note_id: 1, tag: "ai" },
+      { note_id: 2, tag: "ai" },
+      { note_id: 3, tag: "music" },
+    ] as never);
+    const ranked: RankedNote[] = [1, 2, 3].map((id) => rankedNote(id));
+
+    const result = await createService().rerank(ranked, 9, "session", 20);
+
+    // 标签必须一次 IN 查询取回（而非逐条），随后 MMR 依据标签杰卡德相似度重选。
+    expect(noteTagRepository.findByNoteIdIn).toHaveBeenCalledWith([1, 2, 3]);
+    // 选择顺序 1→3→2：第 2 步 note3 与已选集合相似度为 0 而 note2 为 1。
+    expect(result.map((r) => r.noteId)).toEqual([1, 3, 2]);
+  });
+});
+
+/** 生成分数随 ID 确定变化的排序候选，便于断言重排位置且无随机输入。 */
+function rankedNote(noteId: number): RankedNote {
+  return { noteId, finalScore: 1.0 - noteId / 100.0, scores: {} };
+}
+
+/** 按指定审核与可见性构造最小笔记快照。 */
+function note(id: number, status: string, visibility: string): NoteEntity {
+  const now = new Date();
+  return {
+    id,
+    user_id: id + 100,
+    title: "note-" + id,
+    content: "content",
+    status,
+    visibility,
+    category_id: id,
+    created_at: now,
+    updated_at: now,
+  } as unknown as NoteEntity;
+}

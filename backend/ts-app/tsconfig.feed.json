@@ -1,0 +1,20 @@
+﻿{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/common/**/*.ts",
+    "src/config/**/*.ts",
+    "src/db/**/*.ts",
+    "src/redis/**/*.ts",
+    "src/kafka/**/*.ts",
+    "src/health/**/*.ts",
+    "src/security/**/*.ts",
+    "src/test-utils/**/*.ts",
+    "src/feed/**/*.ts",
+    "src/recommend/**/*.ts",
+    "src/note/**/*.ts",
+    "src/user/**/*.ts",
+    "src/social/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist"]
+}
+

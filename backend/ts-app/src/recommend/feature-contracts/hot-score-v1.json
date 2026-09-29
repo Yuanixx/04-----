@@ -1,0 +1,10 @@
+{
+  "version": "hot-score-v1",
+  "description": "rec:hot:last_24h 热榜分权重契约（与 Java 基线一致）。click 不参与热榜分；collect 仅收藏动作加分。",
+  "weights": {
+    "like": 1,
+    "comment": 2,
+    "collect": 3,
+    "share": 2
+  }
+}
