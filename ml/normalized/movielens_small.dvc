@@ -1,0 +1,6 @@
+outs:
+- md5: 66c52f8ba35524302886d544e6251316.dir
+  size: 10761994
+  nfiles: 8
+  hash: md5
+  path: movielens_small

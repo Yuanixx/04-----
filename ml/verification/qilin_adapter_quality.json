@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.1",
+  "as_of": "2026-07-17",
+  "dataset_id": "qilin",
+  "variant": "xhs-search-rec-local-recommendation-only",
+  "input_root": "<DATASETS_DIR>\\Qilin\\raw",
+  "input_fingerprints": {
+    "recommendation_train/train-00000-of-00001.parquet": {"size_bytes": 65785413, "sha256": "42b3679342c369c5df3802355a5fd0029dcedc5709a2248497ae1ac6fe56533d"},
+    "recommendation_test/train-00000-of-00001.parquet": {"size_bytes": 10284114, "sha256": "849d5cce5b2244a535568f72230cc98e4fabb23634b30c98365d8a64cdf0c5f0"},
+    "user_feat/train-00000-of-00001.parquet": {"size_bytes": 2208253, "sha256": "990e03aefd4823f8950e027346a43eca984483ac4fbecc3f77e8f9578363aa57"}
+  },
+  "row_contract": "one row per deduplicated exposure with label_ctr/like/collect/dwell/comment/share multi-hot targets",
+  "column_contract": {
+    "required": ["user_id", "note_id", "event_type", "timestamp", "position", "dwell_time", "category_id", "author_id", "device_id"],
+    "optional_multitask": ["label_ctr", "label_like", "label_collect", "label_dwell", "label_comment", "label_share"]
+  },
+  "metric_definitions": {
+    "positive_exposures": "Exposures with a representative positive action; dwell-only exposures are counted separately.",
+    "negative_exposures": "Exposures whose representative event is view.",
+    "dwell_only_exposures": "Exposures represented by dwell without another positive action."
+  },
+  "default_split_policy": ["recommendation_train"],
+  "training_default_run": {
+    "requests": 83437,
+    "exposures": 1202542,
+    "rows": 1202542,
+    "event_labels": 381134,
+    "users": 10297,
+    "notes": 583208,
+    "duplicate_exposures_merged": 53326,
+    "invalid_requests": 0,
+    "invalid_details": 0,
+    "positive_exposures": 304804,
+    "negative_exposures": 897706,
+    "dwell_only_exposures": 32,
+    "event_label_counts": {"ctr": 302323, "like": 23393, "collect": 4298, "dwell": 46229, "comment": 2969, "share": 1922},
+    "canonical_sha256": "f50edf0daf1644edf4d28822fa6d25a3134aff3cf1203b01d2f29d3c6194b02c"
+  },
+  "full_audit_run": {
+    "included_splits": ["recommendation_train", "recommendation_test"],
+    "requests": 94552,
+    "exposures": 1381943,
+    "rows": 1381943,
+    "event_labels": 439756,
+    "users": 10812,
+    "notes": 655815,
+    "duplicate_exposures_merged": 56492,
+    "duplicate_impression_rows": 0,
+    "empty_user_ids": 0,
+    "empty_note_ids": 0,
+    "invalid_requests": 0,
+    "invalid_details": 0,
+    "representative_event_counts": {"view": 1032036, "dwell": 41, "click": 347006, "like": 2855, "collect": 2, "comment": 2, "share": 1},
+    "event_label_counts": {"ctr": 347006, "like": 27410, "collect": 5099, "dwell": 54639, "comment": 3430, "share": 2172},
+    "canonical_sha256": "c932fdc1e6b7cf765b8c2e9b3a3630ffacabd186faefd0417858c8ba3a8975e0",
+    "repeat_runs": 2,
+    "deterministic": true
+  },
+  "distribution_status": "partial: search, notes, dqa and images are absent locally",
+  "validation_status": "PASS_WITH_PARTIAL_DISTRIBUTION"
+}

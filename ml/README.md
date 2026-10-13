@@ -1,0 +1,113 @@
+# 推荐系统训练管线
+
+这里包含推荐系统训练、模型导出和推理服务代码。特征维度与 Java 在线契约由跨语言 parity 测试约束。
+所有训练脚本既能跑真实数据集也能跑`--smoke-test`生成的合成数据测管线通不通。
+
+## 维度对齐（重点！）
+和Java线上特征严格对齐三个数，改了线上线下不一致直接线上事故：
+- 粗排：50维，XGBoost用
+- 精排：500维，DCN-V2用，前50维就是粗排特征
+- Embedding：128维，召回向量用，和pgvector维度一致
+- 多任务一共6个目标：点击/点赞/收藏/长停留/评论/分享
+
+## 快速开始
+先装依赖，torch是可选的，XGBoost和SVD不需要torch就能跑：
+```bash
+pip install numpy pandas scikit-learn scipy xgboost fastapi uvicorn
+pip install torch onnxruntime  # 跑DCN-V2和双塔的时候再装
+```
+
+### 1. 训练XGBoost粗排模型（不需要torch）
+```bash
+# 冒烟测试，用合成数据跑通流程
+python scripts/train_xgboost.py --smoke-test --output-dir /tmp/test_xgb
+
+# 真实数据训练，先导入数据集再训
+python scripts/train_xgboost.py --manifest path/to/dataset_manifest.json --output-dir models/xgb
+```
+输出50维粗排模型，serving直接加载。
+
+### 2. 训练SVD召回模型（不需要torch）
+```bash
+python scripts/train_svd.py --smoke-test --output-dir /tmp/test_svd
+```
+输出128维的用户和笔记embedding，还有双向ID映射，召回直接用numpy点积算相似度。
+
+### 3. 训练DCN-V2精排模型（需要torch）
+```bash
+python scripts/train_dcnv2.py --smoke-test --epochs 3 --output-dir /tmp/test_dcnv2
+```
+输出500维精排模型，导出ONNX格式给serving用。
+
+### 4. 训练双塔召回模型（需要torch）
+```bash
+python scripts/train_two_tower.py --smoke-test --epochs 3 --output-dir /tmp/test_two_tower
+```
+输出128维embedding，in-batch softmax训练，温度系数0.07。
+
+### 5. 启动推理服务
+```bash
+MODEL_DIR=./models uvicorn serving.app:app --host 0.0.0.0 --port 8000
+```
+接口：
+- `GET /health` 健康检查，返回模型加载状态和维度
+- `POST /v1/predict/coarse` 粗排打分，输入50维特征，返回点击分数
+- `POST /v1/predict/fine` 精排打分，输入500维特征，返回6个任务的分数
+- `POST /v1/calibrate` 固定系数的演示变换；当前没有拟合校准器，不能当成真实CTR概率
+
+## 本地 MLOps 闭环
+
+独立的 MLflow 3.14 + PostgreSQL + MinIO 栈位于
+`infra/mlops/`，不会复用或迁移应用数据库。启动、真实 MovieLens manifest、
+DVC MinIO remote 和模型晋级命令见 `infra/mlops/README.md`。
+
+模型生命周期只使用 Registry aliases：真实数据训练完成后自动更新
+`candidate`，且默认 `promotion_eligible=false`。只有显式记录离线指标证据、
+Serving 契约证据和审批人后，代码才允许晋级 `champion`。带
+`quality.synthetic_smoke_only=true` 的模型只记录实验和制品，
+不会注册，也不能获得任何在线 alias。
+
+数据版本由 DVC 管理，`.dvc/config` 只保存 MinIO endpoint 和 bucket；访问密钥
+必须通过环境变量或未跟踪的 `.dvc/config.local` 提供。
+
+## 验证流程
+
+改完代码跑这几个命令确认没问题：
+```bash
+# 1. 所有文件语法检查
+python -m compileall -q scripts serving ../tests/python/ml
+
+# 2. 单元测试
+python -m pytest ../tests/python/ml -v
+
+# 3. XGBoost冒烟测试
+python scripts/train_xgboost.py --smoke-test --output-dir /tmp/test_xgb
+```
+
+## 避坑指南
+1. **真实训练不用随机切分**。XGBoost/DCN-V2 按时间切分，验证特征统计只拟合 cutoff 前的训练行；这解决验证标签泄漏，但当前训练段内部仍是 cohort 聚合，不等同于逐事件 point-in-time 回放
+2. **负采样只采已曝光负样本**。`backend/scripts/build_negative_samples.py` 只使用 `behavior_event` 中真实 `view`；没有随机曝光标记时不会声称无偏
+3. **新物料/新用户要用贝叶斯平滑**，不然0曝光CTR是0永远排不上来
+4. **smoke 模型仅用于管线验证**，代码会自动标记，不能用于效果报告或线上部署
+5. **torch 是可选依赖**，未安装时仍可导入数据工具，但神经网络训练不可用
+6. **所有文件不要放C盘**，缓存和虚拟环境都放E盘
+
+## 目录结构
+```
+ml/
+├── scripts/
+│   ├── baseline_data.py     # 特征定义、数据预处理、工具函数，所有特征维度在这里
+│   ├── dataset_import.py    # 16 个注册适配器；真实验收状态逐项见 DATASETS.md
+│   ├── train_xgboost.py     # XGBoost粗排训练
+│   ├── train_svd.py         # SVD召回训练
+│   ├── train_dcnv2.py       # DCN-V2精排训练
+│   ├── train_two_tower.py   # 双塔召回训练
+│   ├── faiss_hnsw_baseline.py # 独立离线合成 ANN 基线，不与 Java 在线向量互换
+│   └── download_datasets.py # 数据集下载工具
+├── serving/
+│   └── app.py               # FastAPI推理服务
+├── ../tests/python/ml/            # 集中的 ML 单元与契约测试
+├── ARTIFACT_CONTRACT.md     # 模型产出契约
+├── DATASETS.md              # 数据集说明
+└── README.md                # 本文件
+```

@@ -1,0 +1,59 @@
+{
+  "manifest_schema_version": "1.0",
+  "dataset_root": "${RECSYS_DATA_ROOT}/Qilin/raw",
+  "dataset": {
+    "dataset_id": "qilin",
+    "variant": "xhs-search-rec",
+    "description": "Qilin local recommendation training split; test/search/notes may be present but are not merged into training by default",
+    "source_name": "THUIR",
+    "source_url": "https://huggingface.co/datasets/THUIR/Qilin",
+    "include_splits": ["recommendation_train"]
+  },
+  "download": {
+    "performed_by_adapter": false,
+    "manual_download_required": true,
+    "reason": "Adapter only reads explicitly provisioned official parquet files."
+  },
+  "license": {
+    "name": "Apache 2.0 (Hugging Face dataset metadata; project README separately claims MIT without a repository LICENSE)",
+    "license_acknowledged": true
+  },
+  "limits": {
+    "max_uncompressed_size_bytes": 2147483648,
+    "allow_large": true
+  },
+  "files": [
+    {
+      "path": "recommendation_train/train-00000-of-00001.parquet",
+      "role": "train_interactions",
+      "format": "parquet",
+      "size_bytes": 65785413,
+      "sha256": "42b3679342c369c5df3802355a5fd0029dcedc5709a2248497ae1ac6fe56533d"
+    },
+    {
+      "path": "recommendation_test/train-00000-of-00001.parquet",
+      "role": "test_interactions",
+      "format": "parquet",
+      "optional": true,
+      "size_bytes": 10284114,
+      "sha256": "849d5cce5b2244a535568f72230cc98e4fabb23634b30c98365d8a64cdf0c5f0"
+    },
+    {"path": "search_train/*.parquet", "role": "train_search_interactions", "format": "parquet", "optional": true},
+    {"path": "search_test/*.parquet", "role": "test_search_interactions", "format": "parquet", "optional": true},
+    {
+      "path": "user_feat/train-00000-of-00001.parquet",
+      "role": "user_features",
+      "format": "parquet",
+      "optional": true,
+      "size_bytes": 2208253,
+      "sha256": "990e03aefd4823f8950e027346a43eca984483ac4fbecc3f77e8f9578363aa57"
+    }
+  ],
+  "quality": {
+    "warnings": [
+      "Local inventory on 2026-07-17 contains recommendation train/test and user_feat only.",
+      "Do not include recommendation_test/search_test in model fitting.",
+      "Images and note metadata require separate official downloads and rights review."
+    ]
+  }
+}

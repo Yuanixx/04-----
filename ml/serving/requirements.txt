@@ -1,0 +1,8 @@
+# 仅使用 CPU 的在线推理依赖。训练、MLflow 和 DVC 不进入 Serving 镜像，
+# 使其依赖图和攻击面保持精简。
+fastapi==0.133.1
+numpy==2.4.6
+onnxruntime==1.27.0
+pydantic==2.13.4
+uvicorn==0.41.0
+xgboost-cpu==3.2.0

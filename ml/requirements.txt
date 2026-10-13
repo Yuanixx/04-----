@@ -1,0 +1,20 @@
+# RecSys ML Pipeline
+torch>=2.2.0
+torchrec>=0.6.0
+xgboost>=2.0.0
+scikit-learn>=1.4.0
+pandas>=2.2.0
+polars>=0.20.0
+duckdb>=0.10.0
+numpy>=1.26.0
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.5.0
+mlflow==3.14.0
+dvc[s3]==3.67.1
+onnx>=1.15.0
+onnxruntime-gpu>=1.17.0
+sentence-transformers>=2.2.0
+faiss-cpu>=1.7.4
+transformers>=4.36.0
+matplotlib>=3.8.0

@@ -1,0 +1,36 @@
+{
+  "manifest_schema_version": "1.0",
+  "dataset_root": "${RECSYS_DATA_ROOT}/movielens_small/raw/ml-latest-small",
+  "dataset": {
+    "dataset_id": "movielens",
+    "variant": "ml-latest-small",
+    "description": "MovieLens latest-small real interaction baseline",
+    "source_name": "GroupLens",
+    "source_url": "https://grouplens.org/datasets/movielens/latest/"
+  },
+  "download": {
+    "performed_by_adapter": false,
+    "manual_download_required": true,
+    "reason": "The adapter only reads an explicitly provisioned local dataset."
+  },
+  "license": {
+    "name": "MovieLens research/non-commercial",
+    "license_acknowledged": true
+  },
+  "limits": {},
+  "files": [
+    {
+      "path": "ratings.csv",
+      "role": "interactions",
+      "format": "csv",
+      "size_bytes": 2483723,
+      "sha256": "aa289ca83157595d0df6aea1be6a4ded676ddc4385472e8313a8ed9805352646"
+    }
+  ],
+  "quality": {
+    "warnings": [
+      "Research/non-commercial dataset; do not use as a commercial production corpus.",
+      "Ratings are mapped to implicit events and are only a reproducible real-data baseline."
+    ]
+  }
+}

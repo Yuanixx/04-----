@@ -1,0 +1,21 @@
+# GitHub Actions smoke 训练使用的可复现纯 CPU 依赖。
+# 平台 Serving 与 MLOps 依赖分别保留在各自的锁定文件中。
+# Torch 使用专用 CPU 索引，由 CI 单独安装：
+# torch==2.13.0+cpu
+numpy==2.4.6
+pandas==3.0.3
+scipy==1.17.1
+scikit-learn==1.9.0
+xgboost-cpu==3.2.0
+joblib==1.5.3
+fastapi==0.133.1
+uvicorn==0.41.0
+pydantic==2.13.4
+pytest==9.1.1
+onnx==1.22.0
+onnxscript==0.7.1
+pyarrow==25.0.1
+# 测试链 import backend/scripts（export_behavior_events → import_common）需要
+psycopg2-binary>=2.9.6
+# export_behavior_events 的 Redis 快照分支与 PIT 导出测试需要
+redis>=5.0.1
