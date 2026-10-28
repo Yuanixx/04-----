@@ -1,0 +1,171 @@
+/**
+ * @file DashboardPage.tsx
+ * @brief 仪表盘页：核心指标卡片与趋势图。
+ * @description 聚合展示用户/笔记/互动指标；数据为空或加载失败分别渲染空态与错误态。
+ */
+import { useCallback, useEffect, useState } from "react";
+import { Alert, Button, Col, Divider, Row, Spin, Tag } from "antd";
+import {
+  BarChartOutlined,
+  CheckCircleOutlined,
+  ClockCircleOutlined,
+  EyeOutlined,
+  ReloadOutlined,
+  SafetyOutlined,
+  TeamOutlined,
+  ThunderboltOutlined,
+  UserOutlined,
+} from "@ant-design/icons";
+import {
+  adminApi,
+  errorMessage,
+  type AuditQueueStats,
+  type DashboardMetrics,
+} from "../../api";
+import { formatDate, PageHeading, StatCard } from "../../shared/adminUi";
+
+/** 汇总 DAU、曝光、点击等核心运营指标。 */
+export default function DashboardPage() {
+  const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
+  const [auditStats, setAuditStats] = useState<AuditQueueStats | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    // 看板两个接口并行读取，任一失败保留已有数据并显示错误；30 秒轮询由 effect 清理。
+    setLoading(true);
+    try {
+      const [dashboard, audit] = await Promise.all([
+        adminApi.getDashboard(),
+        adminApi.getAuditStats(),
+      ]);
+      setMetrics(dashboard);
+      setAuditStats(audit);
+      setError(null);
+    } catch (loadError) {
+      setError(errorMessage(loadError));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), 30_000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
+  return (
+    <div>
+      <PageHeading
+        title="数据看板"
+        extra={
+          <>
+            {metrics ? (
+              <Tag color="processing">
+                更新于 {formatDate(metrics.timestamp)}
+              </Tag>
+            ) : null}
+            <Button
+              icon={<ReloadOutlined />}
+              onClick={() => void load()}
+              loading={loading}
+            >
+              刷新
+            </Button>
+          </>
+        }
+      />
+      {error ? (
+        <Alert
+          className="page-alert"
+          type="error"
+          showIcon
+          message="看板加载失败"
+          description={error}
+        />
+      ) : null}
+      <Spin spinning={loading && metrics === null}>
+        <Row gutter={[16, 16]}>
+          <Col xs={24} sm={12} xl={8}>
+            <StatCard
+              title="日活跃用户 (DAU)"
+              value={metrics?.dau ?? 0}
+              icon={<UserOutlined />}
+              color="#4f46e5"
+            />
+          </Col>
+          <Col xs={24} sm={12} xl={8}>
+            <StatCard
+              title="月活跃用户 (MAU)"
+              value={metrics?.mau ?? 0}
+              icon={<TeamOutlined />}
+              color="#0891b2"
+            />
+          </Col>
+          <Col xs={24} sm={12} xl={8}>
+            <StatCard
+              title="今日曝光"
+              value={metrics?.exposure ?? 0}
+              icon={<EyeOutlined />}
+              color="#d97706"
+            />
+          </Col>
+          <Col xs={24} sm={12} xl={8}>
+            <StatCard
+              title="今日 CTR"
+              value={metrics?.ctr ?? 0}
+              suffix="%"
+              precision={2}
+              icon={<BarChartOutlined />}
+              color="#059669"
+            />
+          </Col>
+          <Col xs={24} sm={12} xl={8}>
+            <StatCard
+              title="今日新增用户"
+              value={metrics?.newUsers ?? 0}
+              icon={<UserOutlined />}
+              color="#0d9488"
+            />
+          </Col>
+          <Col xs={24} sm={12} xl={8}>
+            <StatCard
+              title="今日新增笔记"
+              value={metrics?.newNotes ?? 0}
+              icon={<ThunderboltOutlined />}
+              color="#7c3aed"
+            />
+          </Col>
+        </Row>
+        <Divider orientation="left">审核实时状态</Divider>
+        <Row gutter={[16, 16]}>
+          <Col xs={24} md={8}>
+            <StatCard
+              title="待审核"
+              value={auditStats?.pending ?? 0}
+              icon={<ClockCircleOutlined />}
+              color="#d97706"
+            />
+          </Col>
+          <Col xs={24} md={8}>
+            <StatCard
+              title="今日已审核"
+              value={auditStats?.reviewedToday ?? 0}
+              icon={<CheckCircleOutlined />}
+              color="#059669"
+            />
+          </Col>
+          <Col xs={24} md={8}>
+            <StatCard
+              title="一级实时队列"
+              value={auditStats?.realtimePending ?? 0}
+              icon={<SafetyOutlined />}
+              color="#4f46e5"
+            />
+          </Col>
+        </Row>
+      </Spin>
+    </div>
+  );
+}

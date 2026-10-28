@@ -1,0 +1,10 @@
+{
+  "name": "recsys-admin-workspace",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --filter admin dev",
+    "build": "pnpm --filter admin build",
+    "check": "pnpm --filter admin check"
+  },
+  "packageManager": "pnpm@9.0.0"
+}

@@ -1,0 +1,4 @@
+# pnpm 只管理独立 Admin；Next.js Web 使用 apps/web/package-lock.json 和 npm。
+# 两个包管理器的边界必须互斥，避免同一应用同时受两份 lockfile 控制。
+packages:
+  - "apps/admin"
