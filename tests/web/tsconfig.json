@@ -1,0 +1,15 @@
+{
+  "extends": "../../frontend/apps/web/tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "incremental": false,
+    "target": "ES2022",
+    "paths": {
+      "@/*": ["../../frontend/apps/web/*"],
+      "@playwright/test": ["../../frontend/apps/web/node_modules/@playwright/test"]
+    },
+    "typeRoots": ["../../frontend/apps/web/node_modules/@types"],
+    "types": ["node"]
+  },
+  "include": ["../../frontend/apps/web/playwright.config.ts", "./e2e/**/*.ts"]
+}
