@@ -1,0 +1,235 @@
+name: ML Pipeline E2E
+
+# 端到端训练流水线：fixture → PIT Join → 四模型训练 → 制品校验 → shadow 评估 → Serving 集成。
+# 所有训练、评估与模型产物都在 GitHub Actions 上完成，本地不产出任何模型。
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "fixture 随机种子"
+        required: false
+        default: "20261205"
+      days:
+        description: "行为时间窗天数"
+        required: false
+        default: "21"
+  push:
+    branches: [master]
+    paths:
+      - "ml/**"
+      - "tests/python/ml/**"
+      - "tests/acceptance/ml-serving/**"
+      - ".github/workflows/ml-e2e.yml"
+  pull_request:
+    paths:
+      - "ml/**"
+      - "tests/python/ml/**"
+      - "tests/acceptance/ml-serving/**"
+      - ".github/workflows/ml-e2e.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recsys-ml-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONPATH: ${{ github.workspace }}/ml
+  PYTHONDONTWRITEBYTECODE: "1"
+  FIXTURE_DIR: ${{ github.workspace }}/.ci/fixture
+  MODEL_DIR: ${{ github.workspace }}/.ci/models
+  EVIDENCE_DIR: ${{ github.workspace }}/.ci/evidence
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: ml/requirements-ci.txt
+
+      - name: Install training dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r ml/requirements-ci.txt
+          python -m pip install torch==2.13.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install onnxruntime==1.24.1
+
+      - name: Generate deterministic behaviour fixture
+        run: |
+          python ml/scripts/pipeline_fixture.py \
+            --out "$FIXTURE_DIR" \
+            --users 400 --notes 1200 --days "${{ github.event.inputs.days || '21' }}" \
+            --seed "${{ github.event.inputs.seed || '20261205' }}"
+          test -s "$FIXTURE_DIR/interactions.csv"
+          test -s "$FIXTURE_DIR/events.jsonl"
+
+      - name: Point-in-Time join without future leakage
+        run: |
+          python ml/scripts/pit_join.py \
+            --events "$FIXTURE_DIR/events.jsonl" \
+            --notes "$FIXTURE_DIR/notes.jsonl" \
+            --users "$FIXTURE_DIR/users.jsonl" \
+            --out "$FIXTURE_DIR/pit_samples.jsonl"
+          test -s "$FIXTURE_DIR/pit_samples.jsonl"
+
+      - name: Assert PIT sample contract
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          from scripts.baseline_data import COARSE_DIM, EVENT_LABELS
+
+          path = Path(os.environ["FIXTURE_DIR"]) / "pit_samples.jsonl"
+          rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+          assert rows, "PIT 样本为空"
+          assert len(rows[0]["features"]) == COARSE_DIM, len(rows[0]["features"])
+          assert list(rows[0]["labels"]) == list(EVENT_LABELS), rows[0]["labels"]
+          positive = sum(1 for row in rows if row["labels"]["ctr"] == 1)
+          assert 0 < positive < len(rows), f"CTR 正样本必须存在且非全量: {positive}/{len(rows)}"
+          users = {row["user_id"] for row in rows}
+          print(f"pit samples={len(rows)} users={len(users)} ctr_positive={positive}")
+          PY
+
+      - name: Train XGBoost coarse ranker
+        run: |
+          python ml/scripts/train_xgboost.py \
+            --interactions "$FIXTURE_DIR/interactions.csv" \
+            --dataset-id pipeline_fixture \
+            --output-dir "$MODEL_DIR/xgb" \
+            --num-boost-round 80
+
+      - name: Train SVD retrieval baseline
+        run: |
+          python ml/scripts/train_svd.py \
+            --interactions "$FIXTURE_DIR/interactions.csv" \
+            --dataset-id pipeline_fixture \
+            --output-dir "$MODEL_DIR/svd" \
+            --eval-k 10
+
+      - name: Train two-tower retrieval
+        run: |
+          python ml/scripts/train_two_tower.py \
+            --interactions "$FIXTURE_DIR/interactions.csv" \
+            --dataset-id pipeline_fixture \
+            --output-dir "$MODEL_DIR/two_tower" \
+            --epochs 3 --batch-size 256
+
+      - name: Train DCN-V2 fine ranker and export ONNX
+        run: |
+          python ml/scripts/train_dcnv2.py \
+            --interactions "$FIXTURE_DIR/interactions.csv" \
+            --dataset-id pipeline_fixture \
+            --output-dir "$MODEL_DIR/dcnv2" \
+            --epochs 3 --batch-size 256
+          test -s "$MODEL_DIR/dcnv2/dcnv2_model.onnx"
+
+      - name: Assert artifact contract for all four models
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          from scripts.baseline_data import COARSE_DIM, EMBEDDING_DIM, EVENT_LABELS, FINE_DIM
+
+          root = Path(os.environ["MODEL_DIR"])
+          expectations = {
+              "xgb": (COARSE_DIM, "baseline_xgboost_coarse"),
+              "dcnv2": (FINE_DIM, "baseline_dcnv2_fine"),
+          }
+          for name, (dim, model_name) in expectations.items():
+              bundle = root / name
+              schema = json.loads((bundle / "feature_schema.json").read_text(encoding="utf-8"))
+              metadata = json.loads((bundle / "artifact_metadata.json").read_text(encoding="utf-8"))
+              assert schema["feature_dim"] == dim, (name, schema["feature_dim"])
+              assert len(schema["feature_names"]) == dim, name
+              assert metadata["feature_names"] == schema["feature_names"], name
+              assert metadata["model_name"] == model_name, (name, metadata["model_name"])
+              assert list(metadata["label_names"]) == list(EVENT_LABELS), name
+              assert not metadata.get("quality", {}).get("synthetic_smoke_only"), name
+              print(f"{name}: dim={dim} model={model_name}")
+
+          for name in ("svd", "two_tower"):
+              bundle = root / name
+              metadata = json.loads((bundle / "artifact_metadata.json").read_text(encoding="utf-8"))
+              mapping = json.loads((bundle / "id_mapping.json").read_text(encoding="utf-8"))
+              assert mapping["user_id_to_idx"] and mapping["note_id_to_idx"], name
+              import numpy as np
+
+              users = np.load(bundle / "user_embeddings.npy")
+              notes = np.load(bundle / "note_embeddings.npy")
+              assert users.shape[1] == EMBEDDING_DIM, (name, users.shape)
+              assert notes.shape[1] == EMBEDDING_DIM, (name, notes.shape)
+              print(f"{name}: users={users.shape} notes={notes.shape} model={metadata['model_name']}")
+          PY
+
+      - name: Offline shadow/canary evaluation
+        continue-on-error: true
+        run: |
+          python ml/scripts/shadow_canary.py \
+            --samples "$FIXTURE_DIR/pit_samples.jsonl" \
+            --candidate "$MODEL_DIR/xgb" \
+            --out "$EVIDENCE_DIR/shadow_canary.json" \
+            --iterations 200 --min-target-samples 200
+
+      - name: Assert evaluation evidence is well formed
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path(os.environ["EVIDENCE_DIR"]) / "shadow_canary.json"
+          evidence = json.loads(path.read_text(encoding="utf-8"))
+          assert evidence["schema"] == "shadow-canary-v1", evidence["schema"]
+          assert set(evidence["gates"]) >= {
+              "schema_match", "auc", "ndcg_significance", "worst_segment", "passed"
+          }, evidence["gates"]
+          assert evidence["decision"] in {"promote", "hold"}, evidence["decision"]
+          assert evidence["samples"]["count"] > 0
+          assert evidence["gates"]["schema_match"] is True, "样本维度必须与模型契约一致"
+          print(
+              f"decision={evidence['decision']} ndcg10={evidence['metrics']['ndcg10']} "
+              f"gates={evidence['gates']}"
+          )
+          PY
+
+      - name: Build and verify the CPU serving image
+        run: |
+          docker build -f ml/serving/Dockerfile -t recsys-ml-serving:e2e ml
+          docker run -d --name recsys-ml-serving-e2e -p 18000:8000 \
+            -e ALLOW_SYNTHETIC_SMOKE_MODEL=false \
+            -v "$MODEL_DIR/xgb:/models/xgb:ro" \
+            -v "$MODEL_DIR/dcnv2:/models/dcnv2:ro" \
+            recsys-ml-serving:e2e
+          python tests/acceptance/ml-serving/verify_serving.py \
+            --base-url http://127.0.0.1:18000 --timeout 90 --require-fine
+
+      - name: Serving logs
+        if: failure()
+        run: docker logs recsys-ml-serving-e2e 2>/dev/null || true
+
+      - name: Remove serving container
+        if: always()
+        run: docker rm -f recsys-ml-serving-e2e 2>/dev/null || true
+
+      - name: Upload pipeline evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ml-pipeline-evidence
+          path: |
+            .ci/evidence
+            .ci/models/*/artifact_metadata.json
+            .ci/models/*/feature_schema.json
+            .ci/fixture/fixture_manifest.json
+          if-no-files-found: warn

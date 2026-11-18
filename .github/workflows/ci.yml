@@ -1,0 +1,217 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, develop]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recsys-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-script-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend/scripts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/scripts/requirements-test.txt
+      - name: Install isolated script-test dependencies
+        run: python -m pip install -r requirements-test.txt
+      - name: Compile scripts and run isolated unit tests
+        run: |
+          python -m compileall -q .
+          pytest ../../tests/python/backend-scripts -q --tb=short
+
+  backend-ts:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend/ts-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: backend/ts-app/package-lock.json
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Type-check
+        run: npm run check
+      - name: Unit tests
+        run: npm test
+      - name: Production build
+        run: npm run build
+
+  ml-pipeline:
+    runs-on: ubuntu-latest
+    env:
+      PIP_DEFAULT_TIMEOUT: "120"
+      PIP_RETRIES: "5"
+    defaults:
+      run:
+        working-directory: ml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: ml/requirements-ci.txt
+      - name: Install baseline and CPU deep-learning dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-ci.txt
+          python -m pip install torch==2.13.0+cpu --index-url https://download.pytorch.org/whl/cpu
+      - name: Syntax and unit contracts
+        env:
+          PYTHONPATH: ${{ github.workspace }}/ml
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -m compileall -q scripts serving ../tests/python/ml
+          pytest ../tests/python/ml -q --tb=short
+      - name: Four-model smoke training
+        env:
+          PYTHONPATH: ${{ github.workspace }}/ml
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python scripts/train_xgboost.py --smoke-test --min-rows 128 --num-boost-round 5 --output-dir /tmp/recsys-xgb
+          python scripts/train_svd.py --smoke-test --min-rows 128 --eval-k 5 --output-dir /tmp/recsys-svd
+          python scripts/train_two_tower.py --smoke-test --min-rows 128 --epochs 1 --batch-size 64 --output-dir /tmp/recsys-two-tower
+          python scripts/train_dcnv2.py --smoke-test --min-rows 128 --epochs 1 --batch-size 64 --output-dir /tmp/recsys-dcnv2
+          test -s /tmp/recsys-dcnv2/dcnv2_model.onnx
+      - name: Build and verify the CPU serving image
+        env:
+          PYTHONPATH: ${{ github.workspace }}/ml
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          docker build -f serving/Dockerfile -t recsys-ml-serving:ci .
+          docker run --rm recsys-ml-serving:ci \
+            python -c "import onnxruntime, xgboost"
+          docker run -d --name recsys-ml-serving-ci -p 18000:8000 \
+            -e ALLOW_SYNTHETIC_SMOKE_MODEL=true \
+            -v /tmp/recsys-xgb:/models/xgb:ro \
+            -v /tmp/recsys-dcnv2:/models/dcnv2:ro \
+            recsys-ml-serving:ci
+          python ../tests/acceptance/ml-serving/verify_serving.py \
+            --base-url http://127.0.0.1:18000 --timeout 60 --require-fine
+      - name: ML serving logs
+        if: failure()
+        run: docker logs recsys-ml-serving-ci 2>/dev/null || true
+      - name: Remove ML serving container
+        if: always()
+        run: docker rm -f recsys-ml-serving-ci 2>/dev/null || true
+
+  mlops-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Validate MLOps Compose and DVC remote
+        run: |
+          pip install -r ml/requirements-mlops.txt
+          docker compose -f infra/mlops/docker-compose.yml config --quiet
+          docker compose -f infra/mlops/docker-compose.ci.yml config --quiet
+          dvc remote list
+      - name: Start MLflow and PostgreSQL
+        run: docker compose -f infra/mlops/docker-compose.ci.yml -p recsys-mlops-ci up -d --build --wait
+      - name: Verify MLflow health and API
+        run: |
+          curl --fail --silent --show-error http://localhost:5000/health
+          curl --fail --silent --show-error -X POST \
+            -H 'Content-Type: application/json' -d '{"max_results":10}' \
+            http://localhost:5000/api/2.0/mlflow/experiments/search
+      - name: Verify artifact store round-trip
+        run: |
+          pip install mlflow boto3
+          python - <<'PY'
+          from mlflow import MlflowClient
+
+          client = MlflowClient("http://127.0.0.1:5000")
+          experiment_id = client.create_experiment("ci-artifact-roundtrip")
+          run = client.create_run(experiment_id)
+          client.log_metric(run.info.run_id, "auc", 0.5)
+          client.set_terminated(run.info.run_id)
+          loaded = client.get_run(run.info.run_id)
+          assert loaded.data.metrics["auc"] == 0.5, loaded.data.metrics
+          print("artifact store round-trip ok", run.info.run_id)
+          PY
+      - name: MLOps logs
+        if: failure()
+        run: docker compose -f infra/mlops/docker-compose.ci.yml -p recsys-mlops-ci logs
+      - name: Remove MLOps test stack
+        if: always()
+        run: docker compose -f infra/mlops/docker-compose.ci.yml -p recsys-mlops-ci down -v --remove-orphans
+
+  frontend:
+    runs-on: ubuntu-latest
+    env:
+      SITE_URL: https://moment.example
+      ADMIN_APP_URL: https://admin.moment.example
+    defaults:
+      run:
+        working-directory: frontend/apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/apps/web/package-lock.json
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Production build
+        env:
+          NEXT_PUBLIC_API_URL: /api/v1
+        run: npm run build
+      - name: Type-check application and Playwright contracts
+        run: |
+          npx tsc --noEmit --incremental false
+          npm run test:e2e:typecheck
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium webkit
+      - name: Desktop and mobile browser matrix
+        env:
+          PW_USE_PRODUCTION: "1"
+        run: npm run test:e2e
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: tests/reports/web/playwright
+          if-no-files-found: warn
+
+  admin-frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Install locked workspace dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Admin type, API contract, and production build
+        run: pnpm --dir apps/admin check
