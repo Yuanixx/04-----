@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Moment 内容社区与推荐系统知识中枢：默认主链、当前状态、领域地图、流程图谱与全部文档">
+  <title>Moment 知识中枢</title>
+  <link rel="stylesheet" href="00-网页资源/site.css">
+</head>
+<body>
+  <div class="progress" id="progress"></div>
+
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a class="brand" href="#home">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">Moment 知识中枢<small>DOCS</small></span>
+      </a>
+      <nav class="topnav" aria-label="主导航">
+        <a href="#plate-path">默认主链</a>
+        <a href="#plate-system">系统蓝图</a>
+        <a href="#plate-status">当前状态</a>
+        <a href="#plate-domains">领域地图</a>
+        <a href="#plate-flows">流程图谱</a>
+        <a href="#plate-library">全部文档</a>
+        <a href="#plate-run">开始运行</a>
+      </nav>
+      <div class="topbar-right">
+        <span class="clock" id="clock">--:--:--</span>
+        <button class="icon-btn" id="theme-toggle" type="button" title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="home-view" class="home-view">
+
+    <section class="shell hero">
+      <div class="hero-bg" aria-hidden="true">
+        <span class="hero-blob b1"></span>
+        <span class="hero-blob b2"></span>
+        <span class="hero-blob b3"></span>
+        <span class="hero-kanji">知識</span>
+        <span class="hero-grid"></span>
+      </div>
+      <div class="hero-main">
+        <p class="hero-tagline"><span class="live-dot"></span>MOMENT KNOWLEDGE CHANNEL · 24H ON AIR</p>
+        <h1 class="hero-title">理解，从<em>默认主链</em><br>开始。</h1>
+        <p class="lead">这是 Moment 内容社区与推荐系统的知识门户：内容与交互进入统一契约，经过七路召回、排序与重排，形成稳定 Feed，再回流成训练与发布证据。设计规范是目标，不代表已经实现。</p>
+        <div class="cta-row">
+          <a class="btn primary" href="#plate-library">进入文档库</a>
+          <a class="btn" href="#plate-status">查看当前状态</a>
+          <a class="btn" href="#plate-flows">流程图谱</a>
+        </div>
+      </div>
+      <aside class="pipeline-spine" aria-label="默认主链摘要">
+        <div class="spine-node"><span class="spine-seq">01</span><span class="spine-txt"><b>内容 / 用户 / 真实交互</b><span>事实输入与可见性校验</span></span></div>
+        <div class="spine-link"></div>
+        <div class="spine-node"><span class="spine-seq">02</span><span class="spine-txt"><b>多路候选生成</b><span>七路召回 · 归一化 · 去重</span></span></div>
+        <div class="spine-link"></div>
+        <div class="spine-node"><span class="spine-seq">03</span><span class="spine-txt"><b>粗排 → 精排 → 重排</b><span>50D / 500D / 六目标融合</span></span></div>
+        <div class="spine-link"></div>
+        <div class="spine-node"><span class="spine-seq">04</span><span class="spine-txt"><b>稳定 Feed 快照</b><span>Session · 游标分页 · 二次过滤</span></span></div>
+        <div class="spine-link"></div>
+        <div class="spine-node"><span class="spine-seq">05</span><span class="spine-txt"><b>曝光 / 点击 / 六目标反馈</b><span>幂等落库 · 归因窗口</span></span></div>
+        <div class="spine-link"></div>
+        <div class="spine-node"><span class="spine-seq">06</span><span class="spine-txt"><b>无泄漏训练与发布</b><span>PIT 样本 · shadow/canary · champion</span></span></div>
+      </aside>
+    </section>
+
+    <div class="ticker" aria-hidden="true">
+      <div class="ticker-track" id="ticker-track"></div>
+    </div>
+
+    <section class="shell stat-band" id="stat-band" aria-label="关键数字"></section>
+
+    <section class="shell plate" id="plate-path">
+      <div class="plate-head">
+        <div>
+          <span class="plate-num">PLATE 01 · DEFAULT PATH</span>
+          <h2>默认主链</h2>
+        </div>
+        <p>一条路径贯穿全部文档，其余都是这条链上的细节</p>
+      </div>
+      <div class="pipeline-rail" id="pipeline-rail"></div>
+      <div class="pipeline-detail" id="pipeline-detail"></div>
+    </section>
+
+    <section class="shell plate" id="plate-system">
+      <div class="plate-head">
+        <div>
+          <span class="plate-num">PLATE 02 · BLUEPRINT</span>
+          <h2>系统蓝图</h2>
+        </div>
+        <p>模块化单体 · 三件套存储 · Python 训练与 Serving</p>
+      </div>
+      <div class="system-map">
+        <div class="sys-row">
+          <a class="sys-card" data-doc="02-系统架构/01-系统总览.md"><b>Next.js Web</b><span>用户端 · 发现 / 搜索 / 详情 / 互动</span></a>
+          <a class="sys-card" data-doc="02-系统架构/01-系统总览.md"><b>React / Vite Admin</b><span>运营后台 · 审核 / 配置 / A/B / 看板</span></a>
+        </div>
+        <div class="sys-flow"><i>REST + JWT</i></div>
+        <div class="sys-row">
+          <a class="sys-card sys-core" data-doc="02-系统架构/README.md">
+            <b>模块化单体 · backend/ts-app</b>
+            <span>认证 · 内容 · 社交 · Feed · 推荐 · 搜索 · 运营</span>
+            <span class="sys-chips">
+              <span class="sys-chip">七路召回</span>
+              <span class="sys-chip">50D 粗排</span>
+              <span class="sys-chip">500D 精排</span>
+              <span class="sys-chip">重排</span>
+            </span>
+          </a>
+        </div>
+        <div class="sys-flow"><i>事实真值 · 缓存计数 · 行为事件</i></div>
+        <div class="sys-row">
+          <a class="sys-card" data-doc="01-项目手册/04-数据库迁移.md"><b>PostgreSQL 16 + pgvector</b><span>业务真值 · 128D 向量 · V1–V4 迁移</span></a>
+          <a class="sys-card" data-doc="02-系统架构/01-系统总览.md"><b>Redis 7</b><span>会话 / 快照 / 热门池 / 运行时配置</span></a>
+          <a class="sys-card" data-doc="02-系统架构/01-系统总览.md"><b>Kafka</b><span>行为与内容事件 · 幂等消费</span></a>
+        </div>
+        <div class="sys-flow"><i>canonical 数据 · 制品与模型</i></div>
+        <div class="sys-row">
+          <a class="sys-card" data-doc="02-系统架构/08-训练管道.md"><b>Python 训练管线</b><span>XGBoost · SVD · Two-Tower · DCN-V2 · PIT Join</span></a>
+          <a class="sys-card" data-doc="02-系统架构/08-训练管道.md"><b>MLflow 3.14 · DVC 3.67</b><span>实验追踪 · 数据版本 · shadow/canary</span></a>
+          <a class="sys-card" data-doc="04-设计规范/05-推荐域/06-在线推理.md"><b>FastAPI Serving</b><span>coarse / fine 契约 · 确定性降级</span></a>
+        </div>
+      </div>
+    </section>
+
+    <section class="shell plate" id="plate-status">
+      <div class="plate-head">
+        <div>
+          <span class="plate-num">PLATE 03 · STATUS</span>
+          <h2>当前状态</h2>
+        </div>
+        <p>按域统计 ✅ 已实现 · 🔶 基线 · ⬜ 未实现，证据以验收矩阵为准</p>
+      </div>
+      <div class="status-wrap">
+        <div class="status-panel" id="status-panel"></div>
+        <aside class="facts-panel">
+          <h3 style="margin-bottom:8px;font-family:var(--serif);font-weight:600;">关键事实</h3>
+          <dl class="facts-list" id="facts-list"></dl>
+        </aside>
+      </div>
+    </section>
+
+    <section class="shell plate" id="plate-domains">
+      <div class="plate-head">
+        <div>
+          <span class="plate-num">PLATE 04 · DOMAINS</span>
+          <h2>领域地图</h2>
+        </div>
+        <p>9 个业务域的目标设计，按域阅读而不是按文件树漫游</p>
+      </div>
+      <div class="domain-grid" id="domain-grid"></div>
+      <div class="group-strip" id="group-strip"></div>
+    </section>
+
+    <section class="shell plate" id="plate-flows">
+      <div class="plate-head">
+        <div>
+          <span class="plate-num">PLATE 05 · FLOWS</span>
+          <h2>流程图谱</h2>
+        </div>
+        <p>四张流程图的当前口径，灰色虚线为历史目标设计</p>
+      </div>
+      <div class="flow-tabs" id="flow-tabs"></div>
+      <div class="flow-notice" id="flow-notice"></div>
+      <div class="flow-frame" id="flow-canvas"></div>
+      <div class="flow-legend">
+        <span class="flegend-frontend"><i></i>前端</span>
+        <span class="flegend-backend"><i></i>后端</span>
+        <span class="flegend-database"><i></i>存储</span>
+        <span class="flegend-messagebus"><i></i>消息</span>
+        <span class="flegend-security"><i></i>安全</span>
+        <span style="margin-left:auto">实线 = 当前实现 · 虚线 = 异步 / 规划</span>
+      </div>
+    </section>
+
+    <section class="shell plate" id="plate-library">
+      <div class="plate-head">
+        <div>
+          <span class="plate-num">PLATE 06 · LIBRARY</span>
+          <h2>全部文档</h2>
+        </div>
+        <p>点击任意文档在站内阅读器中打开，不会离开本页</p>
+      </div>
+      <div class="library-tools">
+        <input id="library-search" type="search" placeholder="搜索全部文档：Feed、曝光、迁移、模型、认证、召回……" autocomplete="off">
+        <span class="library-count" id="library-count"></span>
+      </div>
+      <div class="quick-grid" id="quick-grid"></div>
+      <div id="library-list"></div>
+      <p class="empty-tip" id="empty-tip">没有匹配的文档。试试「召回」「曝光」「迁移」或「serving」。</p>
+    </section>
+
+    <section class="shell plate" id="plate-run">
+      <div class="plate-head">
+        <div>
+          <span class="plate-num">PLATE 07 · RUN</span>
+          <h2>开始运行</h2>
+        </div>
+        <p>完整命令与证据以验收矩阵为准</p>
+      </div>
+      <div class="commands">
+        <div class="cmd-block">
+          <div class="cmd-head"><span class="dot"></span>启动基础设施与后端<code>第一次启动</code></div>
+          <pre><b># 1. 从 .env.example 创建 .env，写入两把不同的 32+ 字节 JWT secret</b>
+<b># 2. 启动 PostgreSQL / Redis / Kafka</b>
+docker compose --env-file .env \
+  -f infra/docker/docker-compose.yml \
+  -p recsys up -d postgres redis zookeeper kafka
+
+<b># 3. 启动 TS 后端</b>
+Set-Location backend/ts-app
+npm ci
+npm run dev</pre>
+        </div>
+        <div class="cmd-block">
+          <div class="cmd-head"><span class="dot"></span>启动 Web 与 Admin<code>用户端</code></div>
+          <pre><b># Web（同源 API，端口 3000）</b>
+Set-Location ../../frontend/apps/web
+npm ci
+npm run dev -- --hostname 0.0.0.0
+
+<b># Admin（端口 3001）</b>
+Set-Location ../../frontend
+pnpm --dir apps/admin dev -- --host 0.0.0.0
+
+<b># 后端健康检查</b>
+Invoke-WebRequest http://127.0.0.1:8082/actuator/health</pre>
+        </div>
+        <div class="cmd-block">
+          <div class="cmd-head"><span class="dot"></span>验证改动<code>日常门禁</code></div>
+          <pre><b># TS 后端</b>
+Set-Location backend/ts-app
+npx tsc -p tsconfig.json --noEmit
+npx vitest run
+
+<b># Python ML</b>
+Set-Location ../../ml
+python -m compileall -q scripts serving tests
+python -m pytest -p no:cacheprovider tests -q</pre>
+        </div>
+        <div class="cmd-block">
+          <div class="cmd-head"><span class="dot"></span>重建本文档站<code>docs/site</code></div>
+          <pre><b># 1. 构建期数据管线：解析 docs/ 下 Markdown 与流程图 JSON，</b>
+<b>#    生成 文档数据.js / 流程图数据.js（scripts/docs 共享解析模块）</b>
+Set-Location docs/site
+npm run data
+
+<b># 2. Next.js 静态导出到 out/（prebuild 会自动重跑数据管线）</b>
+npm run build</pre>
+        </div>
+      </div>
+      <div class="rule-box">
+        <h3>不要现在做</h3>
+        <ul>
+          <li>分布式训练框架、Flink、Feast、Triton、KServe、Kubernetes；</li>
+          <li>专用向量数据库 Milvus / Pinecone；</li>
+          <li>为尚未存在的客户端重写 Go / Rust SDK；</li>
+          <li>广告系统、复杂多臂赌博机和千万用户容量架构；</li>
+          <li>继续增加模型，却没有真实曝光、PIT 样本和发布门禁。</li>
+        </ul>
+      </div>
+    </section>
+
+  </main>
+
+  <main id="reader-view" class="reader-view" hidden>
+    <aside class="reader-sidebar" aria-label="文档目录">
+      <button class="reader-back" type="button" data-home>← 返回首页</button>
+      <input id="reader-search" class="reader-search" type="search" placeholder="搜索全部文档" autocomplete="off">
+      <div id="reader-tree"></div>
+    </aside>
+    <article class="reader-main">
+      <div id="reader-path" class="reader-path"></div>
+      <div id="reader-meta" class="reader-meta"></div>
+      <details id="reader-diagram" class="reader-diagram" open>
+        <summary>流程图</summary>
+        <div class="flow-notice" id="reader-diagram-notice"></div>
+        <div class="flow-frame" id="reader-diagram-canvas"></div>
+      </details>
+      <div id="reader-content" class="markdown-body"></div>
+      <nav class="reader-nav" id="reader-nav" aria-label="文档翻页"></nav>
+    </article>
+    <aside id="reader-outline" class="reader-outline" aria-label="页内目录"></aside>
+  </main>
+
+  <footer class="shell">
+    <span>Moment 知识中枢 · TypeScript 7 构建 · 离线可开</span>
+    <span>Markdown 是事实源，本页是日常导航 · 按 <span class="kbd">/</span> 搜索，<span class="kbd">[</span><span class="kbd">]</span> 翻页</span>
+  </footer>
+
+  <script src="00-网页资源/文档数据.js"></script>
+  <script src="00-网页资源/流程图数据.js"></script>
+  <script src="00-网页资源/site.js"></script>
+</body>
+</html>

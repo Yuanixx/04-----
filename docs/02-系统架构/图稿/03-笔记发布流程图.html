@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>笔记发布流程</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8f9fa; color: #333; padding: 20px; }
+.container { max-width: 1200px; margin: 0 auto; }
+.header { margin-bottom: 24px; }
+.header h1 { font-size: 24px; font-weight: 600; color: #1a1a2e; }
+.header p { font-size: 14px; color: #666; margin-top: 4px; }
+.diagram { background: #fff; border-radius: 12px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); padding: 24px; overflow-x: auto; }
+.lanes { display: flex; gap: 0; min-height: 400px; position: relative; }
+.lane { flex: 1; min-width: 180px; border-right: 1px solid #e8e8e8; padding: 0 12px; position: relative; }
+.lane:last-child { border-right: none; }
+.lane-header { text-align: center; padding: 8px 4px; font-size: 13px; font-weight: 600; color: #4a4a6a; background: #f0f0f5; border-radius: 6px; margin-bottom: 16px; }
+.lane-header.exception { background: #fff3e0; color: #e65100; }
+.nodes { display: flex; flex-direction: column; gap: 12px; }
+.node { padding: 10px 8px; border-radius: 8px; border: 1.5px solid #e0e0e0; background: #fff; cursor: default; transition: box-shadow 0.15s; position: relative; }
+.node:hover { box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+.node .label { font-size: 13px; font-weight: 600; color: #1a1a2e; }
+.node .sublabel { font-size: 11px; color: #888; margin-top: 2px; }
+.node.frontend { border-left: 3px solid #1976d2; }
+.node.backend { border-left: 3px solid #388e3c; }
+.node.database { border-left: 3px solid #f57c00; }
+.node.messagebus { border-left: 3px solid #7b1fa2; }
+.node.security { border-left: 3px solid #d32f2f; }
+.node.highlight { background: #e3f2fd; border-color: #90caf9; }
+.phases { display: flex; gap: 8px; margin-bottom: 16px; }
+.phase { padding: 4px 12px; border-radius: 12px; font-size: 12px; background: #e8eaf6; color: #3949ab; }
+.edge-labels { font-size: 10px; color: #999; padding: 4px 0; }
+.group { background: #f5f5f5; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+.group .group-label { font-size: 11px; font-weight: 600; color: #666; text-align: center; margin-bottom: 8px; }
+.group.emphasis { background: #e8f5e9; }
+.notice { margin-bottom: 16px; padding: 12px 16px; border: 1px solid #f0ad4e; background: #fff8e1; border-radius: 8px; color: #6b4f00; }
+.notice a { color: inherit; font-weight: 600; }
+.footer { text-align: center; margin-top: 16px; font-size: 11px; color: #aaa; }
+</style>
+</head>
+<body>
+<div class="container">
+<div class="notice"><strong>历史目标设计图：</strong>图中的 MinIO、Faiss、AI 审核和已运行 ES 同步不是当前实现；当前默认本地媒体、人工审核和 PostgreSQL 搜索。请以 <a href="../03-笔记发布流程.md">内容闭环</a> 为准。</div>
+<div class="header"><h1>笔记发布流程</h1><p>上传 → 发布 → 事件分发</p></div>
+<div class="diagram">
+<div class="phases"><span class="phase">上传</span><span class="phase">发布</span><span class="phase">事件处理</span></div><div class="lanes"><div class="lane"><div class="lane-header">客户端</div><div class="node frontend"><div class="label">上传图片</div><div class="sublabel">多张</div></div><div class="node frontend"><div class="label">提交笔记</div><div class="sublabel">标题+内容+标签</div></div></div><div class="lane"><div class="lane-header">NoteService</div><div class="node database"><div class="label">MinIO 存储</div><div class="sublabel">返回 URL</div></div><div class="node database"><div class="label">PostgreSQL</div><div class="sublabel">note + image + tag</div></div><div class="node backend"><div class="label">返回发布成功</div><div class="sublabel">笔记 ID</div></div></div><div class="lane"><div class="lane-header">Kafka 事件</div><div class="node messagebus"><div class="label">note_created</div><div class="sublabel">Kafka Topic</div></div></div><div class="lane"><div class="lane-header">消费者</div><div class="group emphasis"><div class="group-label">并行消费者</div><div class="node backend"><div class="label">ES 索引同步</div><div class="sublabel">Search Consumer</div></div><div class="node backend"><div class="label">Embedding 生成</div><div class="sublabel">写入 Faiss</div></div><div class="node backend"><div class="label">内容审核</div><div class="sublabel">AI + 人工</div></div></div></div></div><div class="edge-labels"><strong>流程连线：</strong> <span>uploadImages→saveMinIO POST /upload; </span><span>saveMinIO→createNote 图片 URL 列表; </span><span>createNote→savePostgres POST /notes; </span><span>savePostgres→emitEvent; </span><span>emitEvent→updateES 异步; </span><span>emitEvent→genEmbedding 异步; </span><span>emitEvent→auditNote 异步; </span><span>savePostgres→returnSuccess; </span><span>returnSuccess→createNote 201 Created; </span></div>
+</div>
+<div class="footer">Generated from JSON workflow definition</div>
+</div>
+</body>
+</html>

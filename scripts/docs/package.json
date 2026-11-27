@@ -1,0 +1,7 @@
+{
+  "name": "recsys-docs-tools",
+  "private": true,
+  "dependencies": {
+    "micromark": "^4.0.2"
+  }
+}

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Feed 推荐流程</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8f9fa; color: #333; padding: 20px; }
+.container { max-width: 1200px; margin: 0 auto; }
+.header { margin-bottom: 24px; }
+.header h1 { font-size: 24px; font-weight: 600; color: #1a1a2e; }
+.header p { font-size: 14px; color: #666; margin-top: 4px; }
+.diagram { background: #fff; border-radius: 12px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); padding: 24px; overflow-x: auto; }
+.lanes { display: flex; gap: 0; min-height: 400px; position: relative; }
+.lane { flex: 1; min-width: 180px; border-right: 1px solid #e8e8e8; padding: 0 12px; position: relative; }
+.lane:last-child { border-right: none; }
+.lane-header { text-align: center; padding: 8px 4px; font-size: 13px; font-weight: 600; color: #4a4a6a; background: #f0f0f5; border-radius: 6px; margin-bottom: 16px; }
+.lane-header.exception { background: #fff3e0; color: #e65100; }
+.nodes { display: flex; flex-direction: column; gap: 12px; }
+.node { padding: 10px 8px; border-radius: 8px; border: 1.5px solid #e0e0e0; background: #fff; cursor: default; transition: box-shadow 0.15s; position: relative; }
+.node:hover { box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+.node .label { font-size: 13px; font-weight: 600; color: #1a1a2e; }
+.node .sublabel { font-size: 11px; color: #888; margin-top: 2px; }
+.node.frontend { border-left: 3px solid #1976d2; }
+.node.backend { border-left: 3px solid #388e3c; }
+.node.database { border-left: 3px solid #f57c00; }
+.node.messagebus { border-left: 3px solid #7b1fa2; }
+.node.security { border-left: 3px solid #d32f2f; }
+.node.highlight { background: #e3f2fd; border-color: #90caf9; }
+.phases { display: flex; gap: 8px; margin-bottom: 16px; }
+.phase { padding: 4px 12px; border-radius: 12px; font-size: 12px; background: #e8eaf6; color: #3949ab; }
+.edge-labels { font-size: 10px; color: #999; padding: 4px 0; }
+.group { background: #f5f5f5; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+.group .group-label { font-size: 11px; font-weight: 600; color: #666; text-align: center; margin-bottom: 8px; }
+.group.emphasis { background: #e8f5e9; }
+.notice { margin-bottom: 16px; padding: 12px 16px; border: 1px solid #f0ad4e; background: #fff8e1; border-radius: 8px; color: #6b4f00; }
+.notice a { color: inherit; font-weight: 600; }
+.footer { text-align: center; margin-top: 16px; font-size: 11px; color: #aaa; }
+</style>
+</head>
+<body>
+<div class="container">
+<div class="notice"><strong>历史目标设计图：</strong>图中的 Two-Tower + Faiss 在线路径和 Redis Bloom Filter 尚未实现，且图未展示当前七路召回。请以 <a href="../04-Feed推荐流程.md">Feed 推荐流程</a> 为准。</div>
+<div class="header"><h1>Feed 推荐流程</h1><p>用户打开首页 → 召回 → 排序 → 重排 → 展示</p></div>
+<div class="diagram">
+<div class="phases"></div><div class="lanes"><div class="lane"><div class="lane-header">客户端</div><div class="node frontend"><div class="label">打开首页</div><div class="sublabel">Feed 请求</div></div></div><div class="lane"><div class="lane-header">RecommendService</div><div class="node backend"><div class="label">获取用户画像</div><div class="sublabel">Redis</div></div><div class="node backend"><div class="label">返回 Top-30</div><div class="sublabel">最终 Feed</div></div></div><div class="lane"><div class="lane-header">召回层</div><div class="group emphasis"><div class="group-label">多路召回</div><div class="node backend"><div class="label">向量召回</div><div class="sublabel">Two-Tower + Faiss ~200</div></div><div class="node backend"><div class="label">热门召回</div><div class="sublabel">Redis ZSet ~50</div></div><div class="node backend"><div class="label">关注召回</div><div class="sublabel">SQL + Redis ~50</div></div><div class="node backend"><div class="label">Merge + 去重</div><div class="sublabel">≈3000 条</div></div></div></div><div class="lane"><div class="lane-header">排序层</div><div class="group emphasis"><div class="group-label">排序漏斗</div><div class="node backend"><div class="label">粗排 XGBoost</div><div class="sublabel">≈500 条 ~50维</div></div><div class="node backend"><div class="label">精排 DCN-V2</div><div class="sublabel">多目标打分</div></div></div></div><div class="lane"><div class="lane-header exception">重排层</div><div class="node backend"><div class="label">MMR 多样性</div><div class="sublabel">品类/作者</div></div><div class="node security"><div class="label">已看过滤</div><div class="sublabel">Redis Bloom Filter</div></div><div class="node backend"><div class="label">作者打散</div><div class="sublabel">同作者不相邻</div></div></div></div><div class="edge-labels"><strong>流程连线：</strong> <span>openFeed→getProfile GET /api/v1/feed; </span><span>getProfile→vectorRecall 并行; </span><span>getProfile→hotRecall 并行; </span><span>getProfile→followRecall 并行; </span><span>vectorRecall→mergeRecall; </span><span>hotRecall→mergeRecall; </span><span>followRecall→mergeRecall; </span><span>mergeRecall→coarseRank 3000 条; </span><span>coarseRank→fineRank 500 条; </span><span>fineRank→rerankMMR; </span><span>rerankMMR→bloomFilter; </span><span>bloomFilter→authorSpread; </span><span>authorSpread→returnFeed; </span><span>returnFeed→openFeed Feed JSON; </span></div>
+</div>
+<div class="footer">Generated from JSON workflow definition</div>
+</div>
+</body>
+</html>

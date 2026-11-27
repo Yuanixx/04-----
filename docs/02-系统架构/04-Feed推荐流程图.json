@@ -1,0 +1,58 @@
+﻿{
+  "schema_version": 1,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Feed 推荐流程",
+    "subtitle": "用户打开首页 → 召回 → 排序 → 重排 → 展示",
+    "status": "archived-target-design; Faiss and RedisBloom labels are not current implementation",
+    "notice": {
+      "label": "历史目标设计图",
+      "text": "图中的 Two-Tower + Faiss 在线路径和 Redis Bloom Filter 尚未实现，且图未展示当前七路召回。",
+      "link": { "href": "04-Feed推荐流程.md", "label": "Feed 推荐流程" }
+    },
+    "output": "images/04-feed-flow.html"
+  },
+  "lanes": [
+    { "id": "client", "label": "客户端" },
+    { "id": "recommend", "label": "RecommendService" },
+    { "id": "recall", "label": "召回层" },
+    { "id": "ranking", "label": "排序层" },
+    { "id": "rerank", "label": "重排层", "variant": "exception" }
+  ],
+  "groups": [
+    { "id": "recallGroup", "label": "多路召回", "lane": "recall", "fromCol": 1, "toCol": 2, "variant": "emphasis" },
+    { "id": "rankGroup", "label": "排序漏斗", "lane": "ranking", "fromCol": 3, "toCol": 4, "variant": "emphasis" }
+  ],
+  "mainPath": ["openFeed", "getProfile", "vectorRecall", "hotRecall", "followRecall", "mergeRecall", "coarseRank", "fineRank", "rerankMMR", "bloomFilter", "authorSpread", "returnFeed"],
+  "nodes": [
+    { "id": "openFeed", "lane": "client", "col": 0, "type": "frontend", "label": "打开首页", "sublabel": "Feed 请求" },
+    { "id": "getProfile", "lane": "recommend", "col": 0, "type": "backend", "label": "获取用户画像", "sublabel": "Redis" },
+    { "id": "vectorRecall", "lane": "recall", "col": 1, "type": "backend", "label": "向量召回", "sublabel": "Two-Tower + Faiss ~200" },
+    { "id": "hotRecall", "lane": "recall", "col": 1, "type": "backend", "label": "热门召回", "sublabel": "Redis ZSet ~50" },
+    { "id": "followRecall", "lane": "recall", "col": 1, "type": "backend", "label": "关注召回", "sublabel": "SQL + Redis ~50" },
+    { "id": "mergeRecall", "lane": "recall", "col": 2, "type": "backend", "label": "Merge + 去重", "sublabel": "≈3000 条" },
+    { "id": "coarseRank", "lane": "ranking", "col": 3, "type": "backend", "label": "粗排 XGBoost", "sublabel": "≈500 条 ~50维" },
+    { "id": "fineRank", "lane": "ranking", "col": 3, "type": "backend", "label": "精排 DCN-V2", "sublabel": "多目标打分" },
+    { "id": "rerankMMR", "lane": "rerank", "col": 4, "type": "backend", "label": "MMR 多样性", "sublabel": "品类/作者" },
+    { "id": "bloomFilter", "lane": "rerank", "col": 4, "type": "security", "label": "已看过滤", "sublabel": "Redis Bloom Filter" },
+    { "id": "authorSpread", "lane": "rerank", "col": 4, "type": "backend", "label": "作者打散", "sublabel": "同作者不相邻" },
+    { "id": "returnFeed", "lane": "recommend", "col": 4, "type": "backend", "label": "返回 Top-30", "sublabel": "最终 Feed" }
+  ],
+  "edges": [
+    { "from": "openFeed", "to": "getProfile", "label": "GET /api/v1/feed", "variant": "emphasis" },
+    { "from": "getProfile", "to": "vectorRecall", "label": "并行", "variant": "emphasis" },
+    { "from": "getProfile", "to": "hotRecall", "label": "并行", "variant": "emphasis" },
+    { "from": "getProfile", "to": "followRecall", "label": "并行", "variant": "emphasis" },
+    { "from": "vectorRecall", "to": "mergeRecall", "variant": "emphasis" },
+    { "from": "hotRecall", "to": "mergeRecall", "variant": "emphasis" },
+    { "from": "followRecall", "to": "mergeRecall", "variant": "emphasis" },
+    { "from": "mergeRecall", "to": "coarseRank", "label": "3000 条", "variant": "emphasis" },
+    { "from": "coarseRank", "to": "fineRank", "label": "500 条", "variant": "emphasis" },
+    { "from": "fineRank", "to": "rerankMMR", "variant": "emphasis" },
+    { "from": "rerankMMR", "to": "bloomFilter", "variant": "emphasis" },
+    { "from": "bloomFilter", "to": "authorSpread", "variant": "emphasis" },
+    { "from": "authorSpread", "to": "returnFeed", "variant": "emphasis" },
+    { "from": "returnFeed", "to": "openFeed", "variant": "return", "label": "Feed JSON", "fromSide": "bottom", "toSide": "bottom" }
+  ],
+  "cards": []
+}

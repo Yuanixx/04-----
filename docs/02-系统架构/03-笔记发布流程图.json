@@ -1,0 +1,53 @@
+﻿{
+  "schema_version": 1,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "笔记发布流程",
+    "subtitle": "上传 → 发布 → 事件分发",
+    "status": "archived-target-design; MinIO/Faiss/AI-audit/ES flow is not current implementation",
+    "notice": {
+      "label": "历史目标设计图",
+      "text": "图中的 MinIO、Faiss、AI 审核和已运行 ES 同步不是当前实现；当前默认本地媒体、人工审核和 PostgreSQL 搜索。",
+      "link": { "href": "03-笔记发布流程.md", "label": "内容闭环" }
+    },
+    "output": "images/03-note-publish-flow.html"
+  },
+  "lanes": [
+    { "id": "client", "label": "客户端" },
+    { "id": "note", "label": "NoteService" },
+    { "id": "kafka", "label": "Kafka 事件" },
+    { "id": "consumers", "label": "消费者" }
+  ],
+  "phases": [
+    { "id": "upload", "label": "上传", "fromCol": 0, "toCol": 1 },
+    { "id": "publish", "label": "发布", "fromCol": 2, "toCol": 3 },
+    { "id": "consume", "label": "事件处理", "fromCol": 4, "toCol": 5 }
+  ],
+  "groups": [
+    { "id": "consumersGroup", "label": "并行消费者", "lane": "consumers", "fromCol": 4, "toCol": 5, "variant": "emphasis" }
+  ],
+  "mainPath": ["uploadImages", "saveMinIO", "createNote", "savePostgres", "emitEvent", "updateES", "genEmbedding", "auditNote"],
+  "nodes": [
+    { "id": "uploadImages", "lane": "client", "col": 0, "type": "frontend", "label": "上传图片", "sublabel": "多张" },
+    { "id": "saveMinIO", "lane": "note", "col": 1, "type": "database", "label": "MinIO 存储", "sublabel": "返回 URL" },
+    { "id": "createNote", "lane": "client", "col": 2, "type": "frontend", "label": "提交笔记", "sublabel": "标题+内容+标签" },
+    { "id": "savePostgres", "lane": "note", "col": 3, "type": "database", "label": "PostgreSQL", "sublabel": "note + image + tag" },
+    { "id": "emitEvent", "lane": "kafka", "col": 3, "type": "messagebus", "label": "note_created", "sublabel": "Kafka Topic" },
+    { "id": "updateES", "lane": "consumers", "col": 4, "type": "backend", "label": "ES 索引同步", "sublabel": "Search Consumer" },
+    { "id": "genEmbedding", "lane": "consumers", "col": 4, "type": "backend", "label": "Embedding 生成", "sublabel": "写入 Faiss" },
+    { "id": "auditNote", "lane": "consumers", "col": 5, "type": "backend", "label": "内容审核", "sublabel": "AI + 人工" },
+    { "id": "returnSuccess", "lane": "note", "col": 3, "type": "backend", "label": "返回发布成功", "sublabel": "笔记 ID" }
+  ],
+  "edges": [
+    { "from": "uploadImages", "to": "saveMinIO", "label": "POST /upload", "variant": "emphasis" },
+    { "from": "saveMinIO", "to": "createNote", "variant": "default", "label": "图片 URL 列表" },
+    { "from": "createNote", "to": "savePostgres", "label": "POST /notes", "variant": "emphasis" },
+    { "from": "savePostgres", "to": "emitEvent", "variant": "emphasis" },
+    { "from": "emitEvent", "to": "updateES", "label": "异步", "variant": "dashed" },
+    { "from": "emitEvent", "to": "genEmbedding", "label": "异步", "variant": "dashed" },
+    { "from": "emitEvent", "to": "auditNote", "label": "异步", "variant": "dashed" },
+    { "from": "savePostgres", "to": "returnSuccess", "variant": "return" },
+    { "from": "returnSuccess", "to": "createNote", "variant": "return", "label": "201 Created", "fromSide": "bottom", "toSide": "bottom" }
+  ],
+  "cards": []
+}

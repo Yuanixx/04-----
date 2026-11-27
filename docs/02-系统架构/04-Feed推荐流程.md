@@ -1,0 +1,145 @@
+# Feed 推荐流程
+
+> 本文描述 2026-07-26 的当前 Java 主链路，不把目标设计写成已上线能力。
+
+## 一句话口径
+
+Feed 已形成“Session 快照 → 七路召回 → 粗排/精排 → 重排 → DB 二次过滤 → 游标分页”的可运行闭环。模型不可用时使用确定性统计降级，不生成随机分数。MovieLens XGBoost coarse 与 DCN-V2 fine 都有真实 `candidate` 并完成独立 serving；fine 仍是 hash 特征/标签不完整的工程基线。主应用已用当前源码重建并通过 8/8 黑盒，但这不等于生产发布。
+
+## 请求与快照时序
+
+```text
+POST /api/v1/feed/session
+  └─ Redis feed:session:{sessionId}
+     userId / expiresAt / cursor，TTL 30 min
+
+GET /api/v1/feed?sessionId=...&cursor=...&pageSize=...
+  ├─ 校验 session 存在、未被其他用户冒用，并续期
+  ├─ 若本 session 尚无结果：
+  │    七路并行召回 → 归一化/加权/去重
+  │    → 50D 粗排 → Top 500 → 500D 精排
+  │    → 六目标融合 → 重排
+  │    → Redis List 保存本 session 的稳定结果快照
+  ├─ 按 offset cursor 从同一快照切片
+  ├─ 批量聚合 Note/User/封面/点赞/评论
+  ├─ 再次剔除非 APPROVED/PUBLIC 内容
+  └─ 写 session seen 与 user read_notes，返回 nextCursor/hasMore
+
+POST /api/v1/feed/refresh?sessionId=...
+  └─ 删除 session seen 与结果快照，保留 sessionId 后重跑第一页
+```
+
+匿名 Session 的 owner 记为 `0`，只能被匿名请求使用；登录用户不能借用匿名或其他用户的 Session。第一页生成的排序结果存入 `feed:session:{sessionId}:results`，后续分页不重新召回，因此分页顺序稳定且不会因每页重排而重复。同一 Java 实例内按 session 条带锁串行化首次构建和刷新，避免并发首屏交错覆盖 Redis List；多实例同时命中同一 session 仍需要后续的分布式协调。
+
+## 七路召回
+
+| channel | 当前数据源 | 路内逻辑 | 边界 |
+|---------|------------|----------|------|
+| `hot` | Redis `rec:hot:last_24h` | 按热度倒序 | 依赖行为消费者更新池；最终可见性由重排/Feed DB 检查兜底 |
+| `vector` | pgvector → Redis → 热门/近期 DB | 同模型版本的 user/note 128D cosine；无结果逐级降级 | 自动生成的 note embedding 是稳定 hash 占位；真实 user embedding 需训练管道写入 |
+| `follow` | PostgreSQL `follow` + `note` | 关注作者近 7 天公开已审核笔记，指数时间衰减 | SQL 直查基线，尚无大规模 fan-out 缓存 |
+| `new_note` | Redis `rec:cold:tier1/2/3` | 三层 ZSet 均以创建时间戳排序，召回时读取统计哈希按时效/CTR 加权 | 是规则冷启动，不是完整流量预算系统 |
+| `tag` | Redis 用户标签兴趣 + `note_tag` | Top 标签匹配近 7 天公开已审核笔记 | 用户兴趣依赖互动事件持续更新 |
+| `itemcf` | Redis 近期行为 + PostgreSQL `user_like` | 通过共同点赞做在线共现排序 | 基线实现；没有离线相似度矩阵、时间衰减和质量评估 |
+| `explore` | Redis tier1 + 笔记统计 | 选择 72 小时内、点击低于阈值的新内容，CTR/时效混排 | 是确定性探索规则，不是 Thompson Sampling |
+
+`RecallOrchestrator` 对已启用路并行调用，每路都有候选上限和超时；有效分数做 min-max 归一化，再乘运行时权重。合并时按 `noteId` 去重保留最高加权分，最终最多 3,000 条。`RecommendationConfigService` 从 Redis `rec:config` 读取动态权重并做约 5 秒本地缓存，非法文本和 `NaN/Infinity` 会回退默认值。
+
+默认配置：
+
+| channel | max candidates | timeout | 默认权重 |
+|---------|----------------|---------|----------|
+| hot | 50 | 200 ms | 1.0 |
+| vector | 200 | 500 ms | 1.0 |
+| follow | 50 | 200 ms | 0.8 |
+| new_note | 50 | 200 ms | 0.6 |
+| tag | 100 | 200 ms | 0.7 |
+| itemcf | 100 | 300 ms | 0.8 |
+| explore | 50 | 200 ms | 0.5 |
+
+这些是本地默认值，不是容量承诺。
+
+## 排序
+
+### 粗排
+
+`FeatureExtractor.extractCoarseFeatures` 为每个候选生成固定 50 维特征，来源包括：
+
+- 召回分、用户/笔记稳定桶；
+- Redis 用户活跃、曝光、点击、点赞、收藏、评论及作者/类目统计，并计算贝叶斯平滑率；
+- PostgreSQL 笔记类目、作者、创建时间、正文长度；
+- 持久化图片数、标签与用户兴趣匹配；
+- UTC 小时、周末、最近类目、新鲜度，以及 16 维统一 MD5 交叉 hash。
+
+Java 调用 FastAPI `/v1/predict/coarse`。成功时按 XGBoost 分数保留 Top 500；连接、响应或制品不可用时，使用召回分、统计热度和稳定用户-笔记桶计算确定性分数。
+
+### 精排与融合
+
+Top 500 进入固定 500 维特征。前 50 维复用 coarse；`fine-hash-v1` 虽保留画像、内容、交叉、行为序列、上下文和统计组合等命名组，但后 450 维当前全部是 `(user_id,note_id,feature_name)` 的稳定 MD5 hash，不能等同于这些真实数据或完整在线 Feature Store。
+
+Java 与 Python 共享 `coarse-v1` 和 `fine-hash-v1`：两组 canonical input 的 50D coarse 与 450D fine extension 跨端 float32 最大绝对误差均为 0，且 fine 保持前 50D 不变。这个结果不覆盖 Redis/PG 实时读取与离线聚合的同快照/PIT 对齐，也不提升 hash 特征语义质量，因此两个真实 bundle 仍只是待继续验收的 `candidate`。
+
+Java 调用 `/v1/predict/fine` 获取六目标分数。非 synthetic MovieLens DCN-V2 ONNX 已在 `recsys-model-serving-final` 返回六目标，当前源码 opt-in Java live test 也验证了 500D 成功/499D 400；但 Collect/Comment/Share 训练集零正样本，不能把对应输出当作有质量证据的预测。未挂载或调用失败时仍走可复现的统计降级。六目标按动态权重做几何融合：
+
+```text
+score = ctr^0.20
+      × like^0.20
+      × collect^0.30
+      × dwell^0.10
+      × comment^0.15
+      × share^0.05
+```
+
+运行时权重会先校验并归一化；无效值回退到默认值。
+
+## 重排与内容安全
+
+当前顺序如下：
+
+1. 从 DB 批量读取候选笔记，立即删除不存在、非 `APPROVED` 或非 `PUBLIC` 的内容。
+2. 精确过滤 `user:{userId}:read_notes`；当前是 Redis Set，不是 Bloom Filter。
+3. 对用户隐藏类目/作者降权。
+4. 根据真实 `created_at` 和可配置半衰期融合 freshness。
+5. 使用真实 category 和 tags 做 MMR；标签相似度为 Jaccard。
+6. 限制同作者总量，并在最近 5 条窗口内限制同类目数量。
+7. 按配置插入运营 pin；pin 也必须通过 `APPROVED + PUBLIC` 检查，且去重。
+8. Feed 聚合时再读一次 DB，防止 Session 生成后内容被拒绝、删除或改为私密。
+
+重排配置 `mmrLambda`、`maxSameAuthor`、`maxSameCategory`、`freshnessHalfLifeHours`、`operationPins`、`operationEvery` 都可由 `rec:config` 动态提供。
+
+## Feed 聚合
+
+`FeedService` 一次批量读取：
+
+- `note`：标题、分类、作者和最新状态；
+- `cc_user`：昵称、头像；
+- `note_image`：`UPLOADED` 且排序最前的封面；
+- `user_like` / `comment`：可见互动计数。
+
+响应项目前包含 `noteId/score/title/coverUrl/authorName/authorAvatar/likeCount/commentCount/category`。批量查询避免逐条 N+1；局部聚合查询失败时会返回空字段或 0，而不是让整页崩溃。
+
+## 状态与事件
+
+笔记发布时是 `PENDING`，不会进入共享推荐池。审核变为 `APPROVED` 后，`note_status_changed` 消费者会写入冷启动/热门池并生成 128D 确定性占位 note embedding；拒绝或删除时从共享池和 embedding 表清理。即使事件延迟，重排和 Feed 返回前的 DB 过滤仍会阻止内容泄露。
+
+点赞、评论、收藏、分享、停留等消费者会更新 Redis 统计，部分事件也落 `behavior_event`。当前 Feed 返回只写 seen Set，仓库中没有从 Feed 主路径发布 `exposure_event` 的 producer，因此“曝光 → Kafka → 训练样本”的反馈闭环仍不完整，不能把 Consumer 的存在写成完整实时数据管道。
+
+## 当前验收
+
+| 层 | 覆盖 |
+|----|------|
+| Java 定向测试 | Session 归属、同 session 并发首屏只构建一次、稳定快照分页、重复过滤、过期结果重建；召回归一化/权重；排序确定性 fallback；重排只覆盖可见性与 pin，MMR/疲劳仍缺定向断言 |
+| Java→fine live（opt-in） | 当前源码 `FineFeatureBuilder → RestTemplate → recsys-model-serving-final` 通过：500D 返回六目标，499D 返回 400；主应用与 Serving 已重建 |
+| API 黑盒脚本 | 他人 Session 403、非法 cursor/pageSize、跨页无重复、刷新、Redis owner/TTL、PG 内容状态检查 |
+| 状态 | 黑盒覆盖范围、最近证据和仍未覆盖的故障/性能组合统一见 [验收矩阵](../01-%E9%A1%B9%E7%9B%AE%E6%89%8B%E5%86%8C/03-%E9%AA%8C%E6%94%B6%E7%9F%A9%E9%98%B5.md) |
+
+## 尚未完成
+
+- 真实训练的用户/物料 embedding 持续写入与版本切换；
+- 可复现的离线 ItemCF/向量评估及线上指标；
+- 用平台曝光与完整六目标正负样本重训/评估 DCN-V2，补 candidate/champion 发布和回滚；
+- Feed 曝光事件生产、PIT 样本生成，以及超出 `coarse-v1` / `fine-hash-v1` 纯公式层的线上快照/离线聚合一致性检查；
+- RedisBloom、跨 Session 长期去重、容量/延迟/故障注入压测；
+- 广告库存、预算、频控和归因。
+
+训练与制品状态见 [08-训练管道.md](./08-%E8%AE%AD%E7%BB%83%E7%AE%A1%E9%81%93.md)，验证命令见 [验收矩阵](../01-%E9%A1%B9%E7%9B%AE%E6%89%8B%E5%86%8C/03-%E9%AA%8C%E6%94%B6%E7%9F%A9%E9%98%B5.md)。

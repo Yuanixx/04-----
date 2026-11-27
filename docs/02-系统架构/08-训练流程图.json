@@ -1,0 +1,60 @@
+﻿{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": {
+    "title": "推荐训练流程",
+    "subtitle": "用户行为 → 实时特征 → 离线训练 → 模型上线",
+    "status": "archived-target-design; Flink/PIT/automatic deployment/Triton are not current implementation",
+    "notice": {
+      "label": "目标架构图",
+      "text": "Flink、Point-in-time Join、自动模型部署、Triton 和在线 Faiss 未实现；当前已接入的是 canonical 训练脚本、MLflow 与 DVC 基础闭环。",
+      "link": { "href": "08-训练管道.md", "label": "训练管道" }
+    },
+    "output": "images/08-training-flow.html"
+  },
+  "stages": [
+    { "label": "行为采集" },
+    { "label": "实时计算" },
+    { "label": "离线存储" },
+    { "label": "模型训练" },
+    { "label": "上线服务" }
+  ],
+  "nodes": [
+    { "id": "view", "type": "frontend", "label": "曝光", "stage": 0, "row": 0, "tag": "impression" },
+    { "id": "click", "type": "frontend", "label": "点击", "stage": 0, "row": 0, "tag": "click" },
+    { "id": "like", "type": "frontend", "label": "点赞/收藏", "stage": 0, "row": 0, "tag": "engagement" },
+    { "id": "dwell", "type": "frontend", "label": "停留", "stage": 0, "row": 0, "tag": "dwell" },
+    { "id": "kafka", "type": "messagebus", "label": "Kafka", "stage": 0, "row": 2, "sublabel": "user_behavior topic" },
+    { "id": "flink", "type": "backend", "label": "Flink", "stage": 1, "row": 1, "sublabel": "实时特征计算" },
+    { "id": "redis", "type": "database", "label": "Redis", "stage": 1, "row": 2, "sublabel": "在线特征" },
+    { "id": "minio", "type": "database", "label": "MinIO", "stage": 2, "row": 1, "sublabel": "原始日志" },
+    { "id": "featureEng", "type": "backend", "label": "Python 特征工程", "stage": 2, "row": 2, "sublabel": "Polars/DuckDB" },
+    { "id": "pitJoin", "type": "backend", "label": "样本生成", "stage": 3, "row": 0, "sublabel": "Point-in-time Join" },
+    { "id": "twoTower", "type": "backend", "label": "Two-Tower", "stage": 3, "row": 1, "sublabel": "召回模型训练" },
+    { "id": "dcn", "type": "backend", "label": "DCN-V2", "stage": 3, "row": 1, "sublabel": "精排模型训练" },
+    { "id": "xgb", "type": "backend", "label": "XGBoost", "stage": 3, "row": 1, "sublabel": "粗排模型训练" },
+    { "id": "mlflow", "type": "backend", "label": "MLflow", "stage": 3, "row": 2, "sublabel": "实验追踪" },
+    { "id": "fastapi", "type": "backend", "label": "FastAPI/Triton", "stage": 4, "row": 1, "sublabel": "模型推理服务" },
+    { "id": "faissIndex", "type": "database", "label": "Faiss 索引", "stage": 4, "row": 2, "sublabel": "向量召回" }
+  ],
+  "flows": [
+    { "from": "view", "to": "kafka", "label": "曝光事件", "classification": "PII touch", "variant": "emphasis" },
+    { "from": "click", "to": "kafka", "label": "点击事件", "classification": "PII touch" },
+    { "from": "like", "to": "kafka", "label": "互动事件", "classification": "PII touch" },
+    { "from": "dwell", "to": "kafka", "label": "停留事件", "classification": "PII touch" },
+    { "from": "kafka", "to": "flink", "label": "实时流", "variant": "emphasis" },
+    { "from": "flink", "to": "redis", "label": "实时特征写入", "variant": "emphasis" },
+    { "from": "kafka", "to": "minio", "label": "离线归档", "variant": "dashed" },
+    { "from": "minio", "to": "featureEng", "label": "原始日志", "variant": "dashed" },
+    { "from": "featureEng", "to": "pitJoin", "label": "特征数据", "variant": "emphasis" },
+    { "from": "pitJoin", "to": "twoTower", "label": "训练样本" },
+    { "from": "pitJoin", "to": "dcn", "label": "训练样本" },
+    { "from": "pitJoin", "to": "xgb", "label": "训练样本" },
+    { "from": "twoTower", "to": "mlflow", "label": "模型记录", "variant": "dashed" },
+    { "from": "dcn", "to": "mlflow", "label": "模型记录", "variant": "dashed" },
+    { "from": "xgb", "to": "mlflow", "label": "模型记录", "variant": "dashed" },
+    { "from": "mlflow", "to": "fastapi", "label": "模型部署", "variant": "emphasis" },
+    { "from": "twoTower", "to": "faissIndex", "label": "向量写入", "variant": "emphasis" }
+  ],
+  "cards": []
+}
