@@ -138,7 +138,7 @@ score = ctr^0.20
 ## 尚未完成
 
 - 真实训练向量的**周期性重训与灰度切换**：当前由 CI/人工跑批导出，在线可用 `recall.vectorSpaceId` 在 `two_tower`/`semantic` 之间切换，但没有定时作业与按空间的双跑对比；
-- 可复现的离线召回评估报告（Recall@K/NDCG@K）与线上指标联动；
+- 可复现的**有区分度**离线召回评估：`evaluate_recall.py` 已接入 CI 并与热度基线对比，但合成 fixture 上绝对值低于随机水平，只能防退化；需要平台曝光数据重跑才有意义；
 - 用平台曝光与完整六目标正负样本重训/评估 DCN-V2，补 candidate/champion 发布和回滚；
 - Feed 曝光事件生产、PIT 样本生成，以及超出 `coarse-v1` / `fine-v2` 纯公式层的线上快照/离线聚合一致性检查；
 - 跨 Session 长期去重、容量/延迟/故障注入压测；
