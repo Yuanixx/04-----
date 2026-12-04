@@ -81,10 +81,28 @@ python scripts/build_itemcf.py --interactions interactions.csv --out itemcf_simi
 # 特征与标签漂移：PSI + 缺失率 + 六目标正例率，fail 时可作为发布门禁
 python scripts/monitor_drift.py --baseline pit_baseline.jsonl --current pit_samples.jsonl \
   --out drift_report.json --fail-on-drift
+
+# 语义召回索引：字符 n-gram TF-IDF + SVD 到 128 维，写 pgvector 并导出清单
+python scripts/build_semantic_index.py --items notes.csv --interactions interactions.csv \
+  --dsn "$DATABASE_URL" --min-coverage 0.95 --output-dir artifacts/semantic
+
+# A/B 曝光归因：SRM 卡方校验 + 两比例 z 检验，分流异常时非零退出
+python scripts/ab_analysis.py --input exposures.jsonl --metric label_ctr \
+  --baseline control --expected-share feed-ranker-v2:control=0.5 \
+  --expected-share feed-ranker-v2:treatment=0.5 --fail-on-srm --output ab_report.json
 ```
 
 后端 `ItemCFRecall` 优先读 `rec:itemcf:sim:{noteId}`，表为空或读取失败时回退
 PostgreSQL 在线共现，因此离线作业未跑或 TTL 过期时召回不会中断。
+
+`build_semantic_index.py` 写入的向量模型名固定为 `sem-ngram-v1`，与后端
+`SemanticRecall` 的常量一致；换 n-gram 区间、维度或算法时必须同时提升
+`model_version`，否则在线会混用两个空间的向量。字符 n-gram 不依赖预训练模型，
+因此可在完全离线环境复现，但语义质量弱于 Sentence-BERT，属于可运行的基线。
+
+`ab_analysis.py` 只用标准库实现卡方/正态尾概率，输入是曝光级事实行（必须带
+`experiment`/`variant`/`user_id` 与六目标标签列之一）。声明配比通过
+`--expected-share` 传入后才会做 SRM；只报数字不给结论，以避免小样本噪声被当成结论。
 
 ## 本地 MLOps 闭环
 
