@@ -500,12 +500,34 @@ def assert_feed_uses_vector_channel(
             "向量通道贡献 0 条候选：检查 note_embedding/user_embedding 空间标识是否与 "
             f"retrieval-space.ts 一致；channelCounts={channel_counts}"
         )
-    return {
+    result: dict[str, Any] = {
         "sessionId": session_id,
         "items": len(items),
+        "noteIds": [item.get("noteId") for item in items],
         "channelCounts": channel_counts,
-        "topNoteIds": [item.get("noteId") for item in items[:5]],
+        "timing": feed.get("timing"),
     }
+    if len(items) < page_size:
+        # 页未填满时补一次大页探测：能区分“快照本身不足”与“首屏组装阶段丢弃”，
+        # 这是排查空页/半空页最省时间的一条证据。
+        status, probeSession = request_json(
+            "POST", api_base_url + "/api/v1/feed/session", payload={}, token=token
+        )
+        probeId = (
+            probeSession.get("sessionId")
+            if status in (200, 201) and isinstance(probeSession, dict)
+            else None
+        )
+        if isinstance(probeId, str) and probeId:
+            status, probeFeed = request_json(
+                "GET",
+                f"{api_base_url}/api/v1/feed?sessionId={probeId}&pageSize=50",
+                token=token,
+                timeout=60.0,
+            )
+            if status == 200 and isinstance(probeFeed, dict):
+                result["probePageSize50"] = len(probeFeed.get("items") or [])
+    return result
 
 
 def assert_feed_items_are_visible(dsn: str, note_ids: Sequence[int]) -> None:
@@ -610,7 +632,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     feed = assert_feed_uses_vector_channel(api_base_url, token)
     assert_feed_items_are_visible(
-        args.dsn, [int(item) for item in feed["topNoteIds"] if item is not None]
+        args.dsn, [int(item) for item in feed["noteIds"] if item is not None]
     )
 
     print(
@@ -619,7 +641,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"coverage={space['coverage']} space_users={space['space_users']} "
         f"smoke_user_vectors={space['user_vectors']} "
         f"items={feed['items']} vector={feed['channelCounts'].get('vector')} "
-        f"hidden_note={hidden_note} top={feed['topNoteIds']}"
+        f"hidden_note={hidden_note} noteIds={feed['noteIds']}"
+    )
+    print(
+        f"recall feed detail: channelCounts={feed['channelCounts']} "
+        f"timing={feed['timing']} probePageSize50={feed.get('probePageSize50')}"
     )
     return 0
 
