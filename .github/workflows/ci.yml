@@ -266,6 +266,8 @@ jobs:
       APP_MINIO_ACCESS_KEY: minioadmin
       APP_MINIO_SECRET_KEY: minioadmin123
       APP_MINIO_BUCKET: recsys-media
+      # 官方 quay 仓库当前拒绝匿名拉取；CI 使用公共镜像并按 digest 固定（仅测试环境，生产由部署方固定）。
+      MINIO_IMAGE: coollabsio/minio@sha256:69b55a1c1c5dc285ce04db96689f5b2102317fc77a50680a1874ca6efd1c87f9
       RECALL_DSN: postgresql://recsys:recsys123@127.0.0.1:5432/recsys
       PYTHONPATH: ${{ github.workspace }}/ml
       PYTHONDONTWRITEBYTECODE: "1"

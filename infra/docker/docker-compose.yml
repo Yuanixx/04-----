@@ -78,8 +78,10 @@ services:
       start_period: 30s
 
   minio:
-    # MinIO 已从 Docker Hub 下架，官方镜像只发布在 quay.io；固定版本避免 latest 漂移破坏 S3 契约。
-    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    # MinIO 官方 quay 仓库已拒绝匿名拉取（401），Docker Hub 官方仓库也已下架。
+    # 默认仍指向官方镜像；CI 等无法拉取官方源的环境通过 MINIO_IMAGE 覆盖为公共镜像，
+    # 生产部署请改为自己的镜像仓库/固定 digest，避免依赖第三方镜像。
+    image: ${MINIO_IMAGE:-quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z}
     command: server /data --console-address ":9001"
     ports:
       - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
