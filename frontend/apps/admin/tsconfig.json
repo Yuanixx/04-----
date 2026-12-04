@@ -16,7 +16,8 @@
       "react": ["node_modules/@types/react"],
       "react/jsx-runtime": ["node_modules/@types/react/jsx-runtime.d.ts"],
       "react/jsx-dev-runtime": ["node_modules/@types/react/jsx-dev-runtime.d.ts"],
-      "vitest": ["node_modules/vitest"]
+      "vitest": ["node_modules/vitest"],
+      "@playwright/test": ["node_modules/@playwright/test"]
     },
     "resolveJsonModule": true,
     "isolatedModules": true,
@@ -24,5 +25,5 @@
     "jsx": "react-jsx",
     "types": ["vite/client", "vitest/globals"]
   },
-  "include": ["src", "vite.config.ts", "../../../tests/admin/**/*.ts"]
+  "include": ["src", "vite.config.ts", "playwright.config.ts", "../../../tests/admin/**/*.ts"]
 }

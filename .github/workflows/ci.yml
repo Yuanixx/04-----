@@ -297,3 +297,98 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Admin type, API contract, and production build
         run: pnpm --dir apps/admin check
+
+  admin-live-smoke:
+    # 运营后台活链路：真实 PostgreSQL/Redis + 真实后端 + 真实 ADMIN 账号 + Playwright。
+    # 断言登录 -> 五个业务页切换 -> 退出；不做像素级快照，避免视觉迭代把门禁变成噪声。
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://127.0.0.1:5432/recsys
+      SPRING_DATASOURCE_USERNAME: recsys
+      SPRING_DATASOURCE_PASSWORD: recsys123
+      SPRING_DATA_REDIS_HOST: 127.0.0.1
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:9092
+      TS_APP_PORT: "8082"
+      JWT_ACCESS_SECRET: ci-admin-smoke-access-secret-0123456789
+      JWT_REFRESH_SECRET: ci-admin-smoke-refresh-secret-9876543210
+      ADMIN_SMOKE_EMAIL: admin@example.com
+      ADMIN_SMOKE_PASSWORD: admin-smoke-pass-123
+      E2E_BASE_URL: http://127.0.0.1:3001
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL and Redis
+        run: >-
+          docker compose -f infra/docker/docker-compose.yml -p recsys-admin-smoke
+          up -d --wait postgres redis
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.0.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Install backend dependencies
+        working-directory: backend/ts-app
+        run: npm ci
+      - name: Apply database migrations
+        working-directory: backend/ts-app
+        run: npm run migrate
+      - name: Start backend
+        working-directory: backend/ts-app
+        run: |
+          npx tsx src/main.ts > /tmp/recsys-backend.log 2>&1 &
+          for attempt in $(seq 1 60); do
+            status=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8082/api/v1/notes?page=0&size=1" || true)
+            if [ -n "$status" ] && [ "$status" != "000" ]; then
+              echo "backend responded with HTTP $status"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "backend did not become reachable"
+          cat /tmp/recsys-backend.log
+          exit 1
+      - name: Seed ADMIN account
+        run: |
+          # 先走真实注册拿到 BCrypt 口令哈希，再把角色提升为 ADMIN：
+          # 直接在 SQL 里插哈希会与线上登录的密码校验口径脱节。
+          status=$(curl -s -o /tmp/register.json -w "%{http_code}" -X POST \
+            -H 'Content-Type: application/json' \
+            -d "{\"nickname\":\"CI 管理员\",\"email\":\"$ADMIN_SMOKE_EMAIL\",\"password\":\"$ADMIN_SMOKE_PASSWORD\"}" \
+            http://127.0.0.1:8082/api/v1/auth/register)
+          echo "register status: $status"
+          cat /tmp/register.json
+          test "$status" = "201"
+          docker compose -f infra/docker/docker-compose.yml -p recsys-admin-smoke exec -T postgres \
+            psql -U recsys -d recsys -c "UPDATE cc_user SET role = 'ADMIN', status = 'ACTIVE' WHERE email = '$ADMIN_SMOKE_EMAIL';"
+          role=$(docker compose -f infra/docker/docker-compose.yml -p recsys-admin-smoke exec -T postgres \
+            psql -U recsys -d recsys -tAc "SELECT role FROM cc_user WHERE email = '$ADMIN_SMOKE_EMAIL';" | tr -d '[:space:]')
+          echo "seeded role: $role"
+          test "$role" = "ADMIN"
+      - name: Install workspace dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+      - name: Install Chromium with system dependencies
+        working-directory: frontend
+        run: pnpm --dir apps/admin exec playwright install --with-deps chromium
+      - name: Admin live smoke
+        working-directory: frontend
+        run: pnpm --dir apps/admin test:e2e
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-playwright-report
+          path: tests/reports/admin/playwright
+          retention-days: 7
+      - name: Backend logs
+        if: failure()
+        run: tail -n 200 /tmp/recsys-backend.log || true
+      - name: Remove admin smoke stack
+        if: always()
+        run: >-
+          docker compose -f infra/docker/docker-compose.yml -p recsys-admin-smoke
+          down -v --remove-orphans
