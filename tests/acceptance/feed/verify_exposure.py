@@ -7,7 +7,8 @@
 2. 只对首页前两条笔记上报 ``source='CLIENT'`` 可视曝光，返回 accepted=2；
 3. 同一批 ``eventId`` 原样重发，返回 accepted=0 / duplicate=2，库内行数不增加；
 4. 不可见笔记（不存在的 noteId）被拒，不落库；
-5. 未登录上报返回 401，空批返回 400。
+5. 未登录上报返回 401，空批返回 400；
+6. 写入一条曝光后的点赞事实，供 ``backend/scripts/export_training_events.py`` 归因。
 
 为什么不用单元测试替代：单测只能证明 SQL 拼接与分支，证明不了
 「唯一索引确实存在、ON CONFLICT 真的吞掉重放、PAGE 与 CLIENT 真的分列」。
@@ -135,6 +136,26 @@ def fetch_client_rows(dsn: str, user_id: int, event_ids: Sequence[str]) -> list[
                 (user_id, list(event_ids)),
             )
             return list(cursor.fetchall())
+    finally:
+        connection.close()
+
+
+def insert_like_interaction(dsn: str, user_id: int, note_id: int) -> None:
+    """写入一条点赞事实，模拟「曝光之后发生互动」，供归因导出步骤使用。
+
+    这里直接写 ``behavior_event`` 而不是调点赞接口：验收目标是归因与样本链路，
+    不是点赞接口本身；用一条确定时间戳的事实可以避免依赖 Kafka 消费者是否在跑。
+    """
+    connection = connect(dsn)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO behavior_event "
+                "(user_id, note_id, event_type, scene, position, watch_time, dwell_time) "
+                "VALUES (%s, %s, 'like', 'FEED', 0, 0, 0)",
+                (user_id, note_id),
+            )
+        connection.commit()
     finally:
         connection.close()
 
@@ -293,6 +314,9 @@ def verify(api_base_url: str, dsn: str, email: str, password: str, page_size: in
     if status != 400:
         raise AssertionError(f"空批上报应返回 400，实际 HTTP {status} {body}")
 
+    # 造一条「曝光后互动」事实，供后续 export_training_events 的归因步骤消费。
+    insert_like_interaction(dsn, user_id, target[0])
+
     return {
         "userId": user_id,
         "sessionId": session_id,
@@ -300,6 +324,7 @@ def verify(api_base_url: str, dsn: str, email: str, password: str, page_size: in
         "clientRows": len(rows),
         "pageRows": page_rows,
         "idempotentReplay": "accepted=0,duplicate=2",
+        "attributionSeed": {"noteId": target[0], "eventType": "like"},
     }
 
 

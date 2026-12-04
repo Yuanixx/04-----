@@ -235,6 +235,12 @@ def seed_database(dsn: str, fixture_dir: Path, smoke_user_id: int) -> dict[str, 
                     """,
                     (user_id, f"CI 用户{user_id}", f"recall-ci-{user_id}@example.com", "x"),
                 )
+            # 与 note 序列同理：显式 ID 插入不推进 cc_user 的 BIGSERIAL 序列，
+            # 不对齐会让播种后通过接口注册的新用户撞主键（表现为 23505）。
+            cursor.execute(
+                "SELECT setval(pg_get_serial_sequence('cc_user','id'), %s)",
+                (user_count,),
+            )
             for row in notes:
                 # fixture 的 category_id 是 "cat-05" 这类字符串，note.category_id 是 INT。
                 digits = "".join(

@@ -329,4 +329,48 @@ describe("AuthService", () => {
     expect(profile.likeReceivedCount).toBe(29);
     expect(userRepository.findProfileStats).toHaveBeenCalledWith(7);
   });
+
+  // 测试点：注册命中邮箱唯一索引时必须翻译成 409 CONFLICT。
+  // 预置：existsByEmail=false，insert 抛 23505 且 constraint=cc_user_email_key；
+  // 步骤：register(...)；
+  // 预期：抛 BusinessException(code=CONFLICT)。这是并发注册的正常竞态出口。
+  it("maps email unique violation to conflict", async () => {
+    userRepository.existsByEmail.mockResolvedValue(false);
+    userRepository.insert.mockRejectedValue(
+      Object.assign(new Error("duplicate key value violates unique constraint"), {
+        code: "23505",
+        constraint: "cc_user_email_key",
+      }),
+    );
+
+    await expect(
+      authService.register({
+        nickname: "reader",
+        email: "reader@example.com",
+        password: "pass-123456",
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  // 测试点：主键冲突不能被伪装成「邮箱已注册」。
+  // 预置：insert 抛 23505 且 constraint=cc_user_pkey（典型来源：显式 ID 播种后序列未推进）；
+  // 步骤：register(...)；
+  // 预期：原样抛出唯一约束错误，不产生 409。误翻译会把序列问题指向邮箱重复，
+  // 让排障方向完全跑偏。
+  it("does not disguise primary key violations as duplicate email", async () => {
+    userRepository.existsByEmail.mockResolvedValue(false);
+    const primaryKeyError = Object.assign(
+      new Error("duplicate key value violates unique constraint"),
+      { code: "23505", constraint: "cc_user_pkey" },
+    );
+    userRepository.insert.mockRejectedValue(primaryKeyError);
+
+    await expect(
+      authService.register({
+        nickname: "reader",
+        email: "reader@example.com",
+        password: "pass-123456",
+      }),
+    ).rejects.toBe(primaryKeyError);
+  });
 });

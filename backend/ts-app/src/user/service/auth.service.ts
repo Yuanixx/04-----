@@ -60,7 +60,11 @@ export class AuthService {
         updated_at: now,
       });
     } catch (err) {
-      if (isUniqueViolation(err)) {
+      // 只有邮箱唯一索引才算「邮箱已注册」。主键/手机号等其它 23505 必须原样抛出：
+      // 把 cc_user_pkey 冲突（典型来源是显式 ID 播种后序列没推进）伪装成重复邮箱，
+      // 会让排障方向完全跑偏。
+      const constraint = uniqueViolationConstraint(err);
+      if (constraint === "" || constraint === EMAIL_UNIQUE_CONSTRAINT) {
         throw BusinessException.conflict("Email already registered");
       }
       throw err;
@@ -252,11 +256,24 @@ export class AuthService {
   }
 }
 
-/** 判断 pg 驱动抛出的唯一约束冲突（SQLSTATE 23505），兼容 code 与 driverError 两种形态。 */
-function isUniqueViolation(err: unknown): boolean {
-  const candidate = err as { code?: unknown; driverError?: { code?: unknown } };
-  return (
-    candidate?.code === "23505" ||
-    candidate?.driverError?.code === "23505"
-  );
+/** cc_user.email 的唯一约束名；并发注册只会命中它。 */
+const EMAIL_UNIQUE_CONSTRAINT = "cc_user_email_key";
+
+/**
+ * 判断 pg 驱动抛出的唯一约束冲突（SQLSTATE 23505），命中时返回约束名。
+ *
+ * <p>驱动不保证一定带 constraint 字段（不同版本/中间件会丢），因此命名为空串时
+ * 调用方按「无法区分」处理；只有确认是其它约束名时才跳过邮箱冲突翻译。
+ */
+function uniqueViolationConstraint(err: unknown): string | null {
+  const candidate = err as {
+    code?: unknown;
+    constraint?: unknown;
+    driverError?: { code?: unknown; constraint?: unknown };
+  };
+  const violated =
+    candidate?.code === "23505" || candidate?.driverError?.code === "23505";
+  if (!violated) return null;
+  const constraint = candidate?.constraint ?? candidate?.driverError?.constraint;
+  return typeof constraint === "string" ? constraint : "";
 }

@@ -141,7 +141,9 @@ export function useExposureReporter(
       clearInterval(interval);
       window.removeEventListener("pagehide", flushOnHide);
       document.removeEventListener("visibilitychange", flushOnHide);
-      for (const timer of timers.values()) clearTimeout(timer);
+      // forEach 而非 for..of：tsconfig 的 target 低于 es2015，Map 迭代器需要
+      // downlevelIteration，直接遍历会让 next build 的类型检查失败。
+      timers.forEach((timer) => clearTimeout(timer));
       timers.clear();
       void flush();
     };

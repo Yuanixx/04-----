@@ -351,6 +351,34 @@ jobs:
         run: |
           python tests/acceptance/feed/verify_exposure.py \
             --dsn "$RECALL_DSN" --api-base-url http://127.0.0.1:8082
+      - name: Export attributed training events
+        # 归因：只有「曝光之后发生」的互动才成为正样本；没有曝光前置的互动一律丢弃。
+        run: |
+          python backend/scripts/export_training_events.py \
+            --db-url "$RECALL_DSN" \
+            --out-dir "$EVIDENCE_DIR/training-events" \
+            --attribution-window-seconds 86400 \
+            --min-attributed 1
+      - name: Build PIT samples from attributed events
+        run: |
+          python ml/scripts/pit_join.py \
+            --events "$EVIDENCE_DIR/training-events/events.jsonl" \
+            --notes "$EVIDENCE_DIR/training-events/notes.jsonl" \
+            --out "$EVIDENCE_DIR/training-events/pit_samples.jsonl"
+      - name: Assert PIT samples contain attributed positives
+        run: |
+          python - <<'PY'
+          import json
+          import pathlib
+          path = pathlib.Path(".ci/evidence/training-events/pit_samples.jsonl")
+          samples = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+          assert samples, "PIT 样本为空：曝光或互动没有进入导出"
+          views = [s for s in samples if s["meta"]["event_type"] == "view"]
+          assert views, "缺少 view 观测负样本：曝光没有转成事件"
+          positives = [s for s in samples if any(s["labels"].values())]
+          assert positives, "没有任何正标签：归因链路没有把互动接到曝光上"
+          print(json.dumps({"samples": len(samples), "views": len(views), "positives": len(positives)}))
+          PY
       - name: Upload recall evidence
         if: always()
         uses: actions/upload-artifact@v4

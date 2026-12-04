@@ -153,7 +153,7 @@ CLIENT 行由前端 `useExposureReporter` 生成：IntersectionObserver 观测�
 - 真实训练向量的**周期性重训与灰度切换**：当前由 CI/人工跑批导出，在线可用 `recall.vectorSpaceId` 在 `two_tower`/`semantic` 之间切换，但没有定时作业与按空间的双跑对比；
 - 可复现的**有区分度**离线召回评估：`evaluate_recall.py` 已接入 CI 并与热度基线对比，但合成 fixture 上绝对值低于随机水平，只能防退化；需要平台曝光数据重跑才有意义；
 - 用平台曝光与完整六目标正负样本重训/评估 DCN-V2，补 candidate/champion 发布和回滚；
-- 曝光归因与 PIT 样本：CLIENT 曝光已可落库，但「曝光 → 点赞/收藏/评论/分享」的归因窗口、样本导出脚本与训练联调尚未完成；
+- 曝光归因与 PIT 样本：`export_training_events.py` 已按「不晚于互动且最近一次 CLIENT 曝光、窗口 ≤86400s」归因并产出 `events.jsonl`/`notes.jsonl`/`manifest.json`，CI 串起 `pit_join.py` 断言正标签存在；仍缺真实平台数据规模下的归因率基线、按周期导出与训练联调；
 - 超出 `coarse-v1` / `fine-v2` 纯公式层的线上快照与离线聚合一致性检查；
 - 跨 Session 长期去重、容量/延迟/故障注入压测；
 - 广告库存、预算、频控和归因。
