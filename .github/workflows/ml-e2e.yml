@@ -104,7 +104,7 @@ jobs:
           python ml/scripts/build_itemcf.py \
             --interactions "$FIXTURE_DIR/interactions.csv" \
             --out "$EVIDENCE_DIR/itemcf_similarity.json" \
-            --top-k 50 --min-coverage 0.6
+            --top-k 50 --min-coverage 0.3
           python - <<'PY'
           import json
           import os

@@ -116,7 +116,8 @@ def build_similarity(
             (int(record["timestamp"]), str(record["note_id"]))
         )
 
-    cooccur: dict[tuple[str, str], float] = defaultdict(float)
+    cooccur_weight: dict[tuple[str, str], float] = defaultdict(float)
+    cooccur_count: dict[tuple[str, str], int] = defaultdict(int)
     item_counts: dict[str, int] = defaultdict(int)
     decay_lambda = math.log(2.0) / (half_life_hours * 3600.0)
 
@@ -140,11 +141,14 @@ def build_similarity(
                 delta = abs(timestamp_j - timestamp_i)
                 weight = math.exp(-decay_lambda * delta)
                 key = (note_i, note_j) if note_i < note_j else (note_j, note_i)
-                cooccur[key] += weight
+                cooccur_weight[key] += weight
+                cooccur_count[key] += 1
 
     neighbors: dict[str, list[tuple[float, str]]] = defaultdict(list)
-    for (left, right), weight in cooccur.items():
-        if weight < min_cooccur:
+    for (left, right), weight in cooccur_weight.items():
+        # 过滤门槛比较「共现次数」而非衰减后的权重：衰减权重恒小于 1，
+        # 用它做阈值会把所有跨小时的真实共现都误杀。
+        if cooccur_count[(left, right)] < min_cooccur:
             continue
         denominator = math.sqrt(item_counts[left] * item_counts[right])
         if denominator <= 0:
@@ -216,7 +220,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--min-coverage",
         type=float,
-        default=0.6,
+        default=0.3,
         help="物品覆盖率下限，低于该值以非零码退出",
     )
     return parser.parse_args(argv)

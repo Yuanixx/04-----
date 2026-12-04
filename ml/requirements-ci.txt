@@ -19,3 +19,5 @@ pyarrow==25.0.1
 psycopg2-binary>=2.9.6
 # export_behavior_events 的 Redis 快照分支与 PIT 导出测试需要
 redis>=5.0.1
+# import_common 的进度条依赖，导出脚本导入链会触发
+tqdm>=4.66.1
