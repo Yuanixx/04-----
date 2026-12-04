@@ -106,9 +106,9 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 
 1. 用平台真实曝光和完整六目标样本替换 MovieLens/hash 基线。
 2. 建真实离线 ItemCF/用户与物料 embedding，并关联 DVC/MLflow 版本。
-3. 修复 Web 的 demo 内容、真实 Feed 翻页、refresh token 和 Admin live E2E。
+3. 修复 Web 的 demo 内容、真实 Feed 翻页与 refresh token；Admin live E2E 已入库并在 CI `admin-live-smoke` 运行，可继续扩展到故障与安全矩阵。
 4. 接入 MinIO/S3 媒体链路和缩略图/扫描。
-5. 完成 Elasticsearch enabled=true 的真实装配与降级验证。
+5. 补 ES 索引写入链路（Kafka→ES、DLQ 重放、outbox 对账）的真实联调；启用态查询已由 CI `search-es` 覆盖。
 6. 增加第二个业务接入场景，证明推荐核心不依赖 Moment 内容模型。
 7. 发布前增加 `LICENSE`、安全说明、贡献指南和版本兼容策略。
 
