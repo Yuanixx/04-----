@@ -326,13 +326,19 @@ jobs:
             --interactions "$FIXTURE_DIR/interactions.csv" \
             --dataset-id pipeline_fixture \
             --output-dir "$MODEL_DIR/two_tower" \
-            --epochs 5 --batch-size 256
+            --epochs 8 --batch-size 256
       - name: Export the trained space into pgvector
         run: |
           python ml/scripts/export_recall_index.py \
             --bundle "$MODEL_DIR/two_tower" \
             --model-name two-tower-v1 --model-version 1 \
             --dsn "$RECALL_DSN" --min-coverage 0.95 \
+            --output-dir "$EVIDENCE_DIR"
+      - name: Offline recall quality gate
+        run: |
+          python ml/scripts/evaluate_recall.py \
+            --bundle "$MODEL_DIR/two_tower" \
+            --interactions "$FIXTURE_DIR/interactions.csv" \
             --output-dir "$EVIDENCE_DIR"
       - name: Assert online recall uses the trained space
         run: |
