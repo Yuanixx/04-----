@@ -58,7 +58,9 @@ services:
       retries: 5
 
   elasticsearch:
-    image: elasticsearch:8.12.0
+    # 与 @elastic/elasticsearch 9.x 客户端同大版本：8.x 服务端会以 media_type_header_exception
+    # 拒绝 9.x 客户端的 compatible-with=9 请求头，导致索引初始化与所有搜索请求失败。
+    image: elasticsearch:9.1.0
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false
