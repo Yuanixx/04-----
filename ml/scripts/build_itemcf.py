@@ -223,7 +223,70 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=0.3,
         help="物品覆盖率下限，低于该值以非零码退出",
     )
+    parser.add_argument(
+        "--redis-url",
+        default=None,
+        help="可选：写入该 Redis 的相似表，供在线 itemcf 召回直接查表",
+    )
+    parser.add_argument(
+        "--redis-prefix",
+        default="rec:itemcf:sim:",
+        help="相似表键前缀，须与后端 ItemCFRecall 的 ITEMCF_SIM_PREFIX 一致",
+    )
+    parser.add_argument(
+        "--redis-ttl-seconds",
+        type=int,
+        default=7 * 24 * 3600,
+        help="相似表 TTL，过期后在线召回自动回退共现统计",
+    )
     return parser.parse_args(argv)
+
+
+def publish_to_redis(
+    payload: Mapping[str, Any],
+    redis_url: str,
+    prefix: str,
+    ttl_seconds: int,
+) -> int:
+    """把相似表写入 Redis ZSET，返回写入的键数量。
+
+    Args:
+        payload: ``build_similarity`` 的返回结构。
+        redis_url: Redis 连接串。
+        prefix: 键前缀。
+        ttl_seconds: 过期时间；<=0 表示不设过期。
+
+    Returns:
+        int: 实际写入的键数量。
+
+    Raises:
+        RuntimeError: redis 客户端缺失或连接失败。
+    """
+    try:
+        import redis
+    except ImportError as exc:  # pragma: no cover - 依赖缺失路径
+        raise RuntimeError("--redis-url 需要安装 redis 客户端") from exc
+
+    client = redis.Redis.from_url(redis_url)
+    written = 0
+    try:
+        pipeline = client.pipeline()
+        for note_id, pairs in payload["similarities"].items():
+            mapping = {str(other): float(score) for other, score in pairs}
+            if not mapping:
+                continue
+            key = f"{prefix}{note_id}"
+            pipeline.delete(key)
+            pipeline.zadd(key, mapping)
+            if ttl_seconds > 0:
+                pipeline.expire(key, ttl_seconds)
+            written += 1
+        pipeline.execute()
+    except Exception as exc:  # noqa: BLE001 - 连接错误需上抛为明确失败
+        raise RuntimeError(f"写入 Redis 失败: {exc}") from exc
+    finally:
+        client.close()
+    return written
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -256,6 +319,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
+    if args.redis_url:
+        written = publish_to_redis(
+            result, args.redis_url, args.redis_prefix, args.redis_ttl_seconds
+        )
+        print(f"published {written} similarity keys to redis prefix {args.redis_prefix}")
     return 0
 
 
