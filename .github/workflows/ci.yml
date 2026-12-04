@@ -320,13 +320,6 @@ jobs:
           echo "backend did not become reachable"
           cat /tmp/recsys-backend.log
           exit 1
-      - name: Assert MinIO media upload and replay
-        # 真实对象存储闭环：上传写 MinIO（本地根目录不得出现该 key）→ 匿名 /media 回放字节一致，
-        # 同时验证伪装 PNG 400、匿名上传 401、不存在对象 404 三条安全边界。
-        run: >-
-          python3 tests/acceptance/media/verify_minio_media.py
-          --api-base-url http://127.0.0.1:8082
-          --local-root backend/ts-app/data/media
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -347,6 +340,14 @@ jobs:
           python tests/acceptance/recall/verify_recall_online.py \
             --phase seed --fixture-dir "$FIXTURE_DIR" --dsn "$RECALL_DSN" \
             --api-base-url http://127.0.0.1:8082 --ready-timeout 120
+      - name: Assert MinIO media upload and replay
+        # 放在种子之后：fixture 假定首个注册用户从 ID=1 开始，媒体脚本会注册自己的账号。
+        # 真实对象存储闭环：上传写 MinIO（本地根目录不得出现该 key）→ 匿名 /media 回放字节一致，
+        # 同时验证伪装 PNG 400、匿名上传 401、不存在对象 404 三条安全边界。
+        run: >-
+          python3 tests/acceptance/media/verify_minio_media.py
+          --api-base-url http://127.0.0.1:8082
+          --local-root backend/ts-app/data/media
       - name: Train two-tower retrieval
         run: |
           python ml/scripts/train_two_tower.py \

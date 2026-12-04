@@ -90,10 +90,18 @@ test.describe('首页推荐流', () => {
     const pauseButton = page.getByRole('button', { name: '暂停自动播放' });
     await pauseButton.click();
     await page.getByRole('button', { name: '继续自动播放' }).click();
-    await page.mouse.move(1, 1);
+    // 恢复后必须把指针与焦点都移出轮播：hover/focus 任一残留都会让 autoPlaying
+    // 继续为 false，历史上这条用例的偶发失败正是焦点停在按钮上、指针坐标仍落在轮播内。
+    await page.evaluate(() => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement) active.blur();
+    });
+    // hover 页脚：把指针移到轮播外的确定元素（避免 (1,1) 恰好落在全宽 hero 内）。
+    await page.getByTestId('moment-footer').hover();
+    await expect(page.getByRole('button', { name: '暂停自动播放' })).toBeVisible();
 
     const resumedId = await carousel.getAttribute('data-active-note-id');
-    await expect.poll(() => carousel.getAttribute('data-active-note-id'), { timeout: 12_000 }).not.toBe(resumedId);
+    await expect.poll(() => carousel.getAttribute('data-active-note-id'), { timeout: 20_000 }).not.toBe(resumedId);
     await expect.poll(() => page.evaluate(() => document.activeElement?.getAttribute('aria-label'))).not.toBe('继续自动播放');
   });
 
