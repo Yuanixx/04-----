@@ -297,6 +297,52 @@ jobs:
           )
           PY
 
+      - name: Assert promotion gate rejects unproven evidence
+        # 发布门禁的安全性质：decision=promote 必须真的可晋级；门禁失败即使
+        # decision 写成 promote 也一律拒绝。真实 fixture 通常判 hold，这里不断言
+        # 它能晋级，只断言「未经证明的证据拿不到晋级记录」。
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          from scripts.promotion_gate import evaluate_evidence
+
+          evidence = json.loads(
+              (Path(os.environ["EVIDENCE_DIR"]) / "shadow_canary.json").read_text(encoding="utf-8")
+          )
+          real = evaluate_evidence(evidence)
+          if real["decision"] == "promote":
+              assert real["promotable"], real["problems"]
+
+          gates = {
+              "schema_match": True,
+              "auc": True,
+              "ndcg_significance": True,
+              "worst_segment": True,
+              "passed": True,
+          }
+          naive = {
+              "schema": "shadow-canary-v1",
+              "decision": "promote",
+              "samples": {"count": 500},
+              "gates": dict(gates, auc=False),
+          }
+          assert not evaluate_evidence(naive)["promotable"], "门禁失败却仍被判定可晋级"
+
+          ok = evaluate_evidence(
+              {"schema": "shadow-canary-v1", "decision": "promote", "samples": {"count": 500}, "gates": gates}
+          )
+          assert ok["promotable"], ok["problems"]
+          print(
+              json.dumps(
+                  {"real_decision": real["decision"], "real_promotable": real["promotable"]},
+                  ensure_ascii=False,
+              )
+          )
+          PY
+
       - name: Build and verify the CPU serving image
         run: |
           docker build -f ml/serving/Dockerfile -t recsys-ml-serving:e2e ml
