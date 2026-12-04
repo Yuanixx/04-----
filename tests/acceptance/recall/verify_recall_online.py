@@ -444,13 +444,17 @@ def assert_ann_respects_visibility(
 # 在线 Feed
 # --------------------------------------------------------------------------- #
 def login(api_base_url: str, email: str, password: str) -> tuple[int, str]:
-    """登录冒烟账号，返回 (userId, accessToken)。"""
+    """登录冒烟账号，返回 (userId, accessToken)。
+
+    登录端点的 HTTP 状态是 201（控制器显式声明 CREATED），因此这里同时接受 200/201；
+    只认 200 会把成功响应当成失败。
+    """
     status, body = request_json(
         "POST",
         api_base_url + "/api/v1/auth/login",
         payload={"email": email, "password": password},
     )
-    if status != 200 or not isinstance(body, dict):
+    if status not in (200, 201) or not isinstance(body, dict):
         raise AssertionError(f"登录失败: HTTP {status} {body}")
     token = body.get("accessToken")
     user_id = body.get("userId")
