@@ -101,3 +101,6 @@ playwright-report/
 test-results/
 *.log
 logs/
+
+# 端到端训练流水线在本地复现时的中间目录（Actions 上只作为 artifact 上传）
+.ci/
