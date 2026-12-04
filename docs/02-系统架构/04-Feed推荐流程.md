@@ -124,7 +124,20 @@ score = ctr^0.20
 
 笔记发布时是 `PENDING`，不会进入共享推荐池。审核变为 `APPROVED` 后，`note_status_changed` 消费者把内容写入冷启动/热门池；拒绝或删除时从共享池清理，并删除该笔记在所有模型空间下的 `note_embedding` 行。事件流不生成向量：笔记/用户向量由离线训练 + `export_recall_index.py` 整批导出，在线链路只读。即使事件延迟，重排和 Feed 返回前的 DB 过滤仍会阻止内容泄露。
 
-点赞、评论、收藏、分享、停留等消费者会更新 Redis 统计，部分事件也落 `behavior_event`。当前 Feed 返回只写 seen Set，仓库中没有从 Feed 主路径发布 `exposure_event` 的 producer，因此“曝光 → Kafka → 训练样本”的反馈闭环仍不完整，不能把 Consumer 的存在写成完整实时数据管道。
+点赞、评论、收藏、分享、停留等消费者会更新 Redis 统计，部分事件也落 `behavior_event`。Feed 主路径不发布 `exposure_event`，曝光事实直接写 PostgreSQL；客户端可视曝光是独立端点，不经过 Kafka。
+
+## 曝光事实：PAGE 与 CLIENT
+
+`feed_exposure` 有两种来源，语义不能互换：
+
+| source | 写入时机 | 证明什么 | 训练可用 |
+|--------|----------|----------|----------|
+| `PAGE` | `GET /feed` 组装完一页后 | 服务端把这条笔记放进了返回页 | 否 |
+| `CLIENT` | `POST /api/v1/feed/exposure` | 卡片进入可视区 ≥50%、停留 ≥500ms | 是 |
+
+CLIENT 行由前端 `useExposureReporter` 生成：IntersectionObserver 观测瀑布流卡片，`eventId = ${sessionId}:${noteId}` 固定不变，2s 一批上报；服务端按 `(user_id, event_id)` 唯一索引做 `ON CONFLICT DO NOTHING`，返回 `{accepted, duplicate, rejected}`。拒绝来源有三类：字段非法、批内重复、笔记不再是 `APPROVED+PUBLIC`（避免下架内容继续产生负样本）。
+
+这条设计修掉的是「返回页面即曝光」的污染：首屏之外的卡片从未进入视口却会被计为曝光，据其生成的未点击负样本会把用户真正喜欢的内容标成负例。PAGE 行保留下来只服务 A/B 分桶完整性（SRM）与位置偏差基数。
 
 ## 当前验收
 
@@ -140,7 +153,8 @@ score = ctr^0.20
 - 真实训练向量的**周期性重训与灰度切换**：当前由 CI/人工跑批导出，在线可用 `recall.vectorSpaceId` 在 `two_tower`/`semantic` 之间切换，但没有定时作业与按空间的双跑对比；
 - 可复现的**有区分度**离线召回评估：`evaluate_recall.py` 已接入 CI 并与热度基线对比，但合成 fixture 上绝对值低于随机水平，只能防退化；需要平台曝光数据重跑才有意义；
 - 用平台曝光与完整六目标正负样本重训/评估 DCN-V2，补 candidate/champion 发布和回滚；
-- Feed 曝光事件生产、PIT 样本生成，以及超出 `coarse-v1` / `fine-v2` 纯公式层的线上快照/离线聚合一致性检查；
+- 曝光归因与 PIT 样本：CLIENT 曝光已可落库，但「曝光 → 点赞/收藏/评论/分享」的归因窗口、样本导出脚本与训练联调尚未完成；
+- 超出 `coarse-v1` / `fine-v2` 纯公式层的线上快照与离线聚合一致性检查；
 - 跨 Session 长期去重、容量/延迟/故障注入压测；
 - 广告库存、预算、频控和归因。
 

@@ -5,12 +5,13 @@
  */
 "use client";
 
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { SearchX } from "lucide-react";
 import { CategoryTabs } from "./category-tabs";
 import { FeedCard } from "./feed-card";
 import { filterFeedNotes } from "./feed-model";
 import type { FeedNote, FeedSource } from "./feed-types";
+import { useExposureReporter } from "./use-exposure-reporter";
 import { useFeedState } from "./use-feed-state";
 import { useProgressiveFeed } from "./use-progressive-feed";
 
@@ -48,6 +49,10 @@ export function CategoryFeed({
   // 默认落在“推荐”Tab，与 FEED_TABS 首项 key 对应。
   const [activeTab, setActiveTab] = useState("recommend");
   const feed = useFeedState(initialNotes);
+  // 瀑布流容器：可视曝光观测的根节点（卡片带 data-exposure-note-id）。
+  const gridRef = useRef<HTMLDivElement>(null);
+  // 只上报真正进入可视区的卡片；匿名/降级态由 hook 内部短路。
+  useExposureReporter(feed.sessionId, gridRef);
   // 过滤是 O(n) 遍历，useMemo 缓存避免每次渲染重算。
   const filteredNotes = useMemo(
     () => filterFeedNotes(feed.notes, activeTab),
@@ -76,7 +81,11 @@ export function CategoryFeed({
       <section aria-label="推荐内容">
         <CategoryTabs activeTab={activeTab} onChange={changeTab} />
         <div className="mx-auto w-full max-w-[1564px] px-3 py-4 sm:px-6 lg:px-8">
-          <div className="discovery-masonry" data-testid="feed-grid">
+          <div
+            ref={gridRef}
+            className="discovery-masonry"
+            data-testid="feed-grid"
+          >
             {progressive.visibleNotes.map((note) => (
               <FeedCard key={note.id} note={note} />
             ))}

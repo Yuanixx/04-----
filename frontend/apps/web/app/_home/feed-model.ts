@@ -50,6 +50,8 @@ export function mapFeedItems(items: FeedItem[]): FeedNote[] {
     likes: item.likeCount || 0,
     imgW: 400,
     imgH: 400 + (index % 3) * 67,
+    // 页内下标即后端曝光 position 的口径（每页从 0 重新计数）。
+    position: index,
     coverUrl: item.coverUrl,
     href: `/note/${item.noteId}`,
   }));

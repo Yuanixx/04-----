@@ -48,6 +48,8 @@ export function useFeedState(initialNotes: readonly FeedNote[]): FeedState {
   // session/cursor 就绪前哨兵触发 loadMore 会被守卫静默拦截。
   const [state, setState] = useState<FeedState>({
     notes: previewRef.current,
+    // 会话未建立前没有 sessionId：此时任何曝光都不该上报。
+    sessionId: null,
     source: "preview",
     loading: true,
     loadingMore: false,
@@ -122,6 +124,7 @@ export function useFeedState(initialNotes: readonly FeedNote[]): FeedState {
           notes.length > 0
             ? {
                 notes,
+                sessionId: session.sessionId,
                 source: "api",
                 loading: false,
                 loadingMore: false,
@@ -130,6 +133,7 @@ export function useFeedState(initialNotes: readonly FeedNote[]): FeedState {
               }
             : {
                 notes: previewRef.current,
+                sessionId: session.sessionId,
                 source: "cold-start",
                 loading: false,
                 loadingMore: false,
@@ -142,6 +146,7 @@ export function useFeedState(initialNotes: readonly FeedNote[]): FeedState {
         if (!cancelled) {
           setState({
             notes: previewRef.current,
+            sessionId: null,
             source: "mock",
             loading: false,
             loadingMore: false,

@@ -41,6 +41,13 @@ import type { FeedNote } from "./feed-types";
 export function FeedCard({ note }: { note: FeedNote }) {
   // 统一经 feed-model 兜底：coverUrl 为空时回退 Picsum 占位，渲染层无需判空。
   const coverSource = getSafeCoverSource(note);
+  // 曝光标记只加在后端推荐产出的卡片上：静态预览没有 position，
+  // 不参与视区观测，避免把「服务端注入的占位内容」算进真实曝光。
+  // 值为 undefined 时 React 不渲染该属性，选择器也就不会命中。
+  const exposureNoteId =
+    note.position == null ? undefined : String(note.id);
+  const exposurePosition =
+    note.position == null ? undefined : String(note.position);
   const content = (
     <>
       <div
@@ -89,6 +96,8 @@ export function FeedCard({ note }: { note: FeedNote }) {
       prefetch={false}
       className={className}
       data-testid="feed-card"
+      data-exposure-note-id={exposureNoteId}
+      data-exposure-position={exposurePosition}
     >
       {content}
     </Link>
@@ -98,6 +107,8 @@ export function FeedCard({ note }: { note: FeedNote }) {
       className={className}
       data-testid="feed-card"
       aria-label={`${note.title}（预览）`}
+      data-exposure-note-id={exposureNoteId}
+      data-exposure-position={exposurePosition}
     >
       {content}
     </article>

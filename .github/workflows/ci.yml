@@ -345,6 +345,12 @@ jobs:
           python tests/acceptance/recall/verify_recall_online.py \
             --phase verify --dsn "$RECALL_DSN" \
             --api-base-url http://127.0.0.1:8082
+      - name: Assert client exposure closed loop
+        # 曝光闭环：可视上报 → event_id 幂等 → PAGE/CLIENT 来源隔离 → 鉴权与契约边界。
+        # PAGE 行只是「返回了页面」，CLIENT 行才是训练与负样本可用的事实源。
+        run: |
+          python tests/acceptance/feed/verify_exposure.py \
+            --dsn "$RECALL_DSN" --api-base-url http://127.0.0.1:8082
       - name: Upload recall evidence
         if: always()
         uses: actions/upload-artifact@v4

@@ -437,17 +437,25 @@ CREATE INDEX IF NOT EXISTS idx_message_related_note ON user_message(related_note
 CREATE INDEX IF NOT EXISTS idx_report_user ON note_report(user_id);
 CREATE INDEX IF NOT EXISTS idx_report_processed_by ON note_report(processed_by);
 
--- Feed 曝光事实表，与 Flyway V5 保持一致（新库直建 schema，旧库走迁移）。
+-- Feed 曝光事实表，与迁移 V5/V6 保持一致（新库直建 schema，旧库走迁移）。
+-- source 区分两类事实：PAGE=服务端返回页面的候选曝光，CLIENT=客户端可视区确认曝光。
 CREATE TABLE IF NOT EXISTS feed_exposure (
-    id          BIGSERIAL PRIMARY KEY,
-    user_id     BIGINT NOT NULL,
-    session_id  VARCHAR(64) NOT NULL,
-    note_id     BIGINT NOT NULL,
-    position    INT NOT NULL DEFAULT 0,
-    experiment  VARCHAR(64) NOT NULL DEFAULT '',
-    bucket      VARCHAR(32) NOT NULL DEFAULT 'control',
-    exposed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    id            BIGSERIAL PRIMARY KEY,
+    user_id       BIGINT NOT NULL,
+    session_id    VARCHAR(64) NOT NULL,
+    note_id       BIGINT NOT NULL,
+    position      INT NOT NULL DEFAULT 0,
+    experiment    VARCHAR(64) NOT NULL DEFAULT '',
+    bucket        VARCHAR(32) NOT NULL DEFAULT 'control',
+    exposed_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    event_id      VARCHAR(64),
+    source        VARCHAR(16) NOT NULL DEFAULT 'PAGE',
+    dwell_ms      INT NOT NULL DEFAULT 0,
+    visible_ratio DOUBLE PRECISION
 );
 CREATE INDEX IF NOT EXISTS idx_feed_exposure_user_time ON feed_exposure(user_id, exposed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_feed_exposure_exp_bucket_time ON feed_exposure(experiment, bucket, exposed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_feed_exposure_note_time ON feed_exposure(note_id, exposed_at DESC);
+-- 幂等键：唯一索引把 NULL 视为互不相等，PAGE 行（event_id IS NULL）可无限多行。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_feed_exposure_user_event ON feed_exposure(user_id, event_id);
+CREATE INDEX IF NOT EXISTS idx_feed_exposure_client_time ON feed_exposure(user_id, exposed_at DESC) WHERE source = 'CLIENT';

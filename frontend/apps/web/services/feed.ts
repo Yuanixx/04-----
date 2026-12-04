@@ -36,6 +36,28 @@ export interface FeedSession {
   userId: number;
 }
 
+/**
+ * 一条客户端可视曝光。
+ *
+ * eventId 由客户端在「卡片首次进入可视区」时生成并保持不变：服务端按
+ * (user, eventId) 唯一约束去重，因此重试与离线补发不会重复计曝光。
+ */
+export interface ExposureEventPayload {
+  eventId: string;
+  noteId: number;
+  sessionId: string;
+  position: number;
+  dwellMs?: number;
+  visibleRatio?: number;
+}
+
+/** 上报结果：accepted+duplicate+rejected = 去重后的本批条数。 */
+export interface ExposureReportResult {
+  accepted: number;
+  duplicate: number;
+  rejected: number;
+}
+
 export const feedService = {
   createSession: () => api.post<FeedSession>("/feed/session"),
 
@@ -59,4 +81,8 @@ export const feedService = {
       userId?: number;
       reason?: string;
     }>(`/feed/session/${sessionId}/status`),
+
+  // 可视曝光上报：只在卡片真正进入可视区后调用，必须登录（匿名没有稳定身份可归因）。
+  reportExposures: (events: ExposureEventPayload[]) =>
+    api.post<ExposureReportResult>("/feed/exposure", { events }),
 };

@@ -37,6 +37,11 @@ export interface FeedNote {
   /** 封面原始高度（px），与 imgW 共同锁定卡片宽高比防止 CLS。 */
   imgH: number;
   /**
+   * 该卡片在推荐响应中的页内下标（0 起）；只有来自后端推荐的笔记才有值。
+   * 曝光上报带这个位置，离线才能做位置偏差（position bias）校正。
+   */
+  position?: number;
+  /**
    * 正式封面地址；null 表示后端尚未产出封面，
    * 渲染层回退到 Picsum 随机占位图（见 getSafeCoverSource）。
    */
@@ -60,6 +65,11 @@ export type FeedSource = "preview" | "api" | "mock" | "cold-start";
 export interface FeedState {
   /** 当前已归一化的笔记列表（翻页时按 id 去重合并）。 */
   notes: FeedNote[];
+  /**
+   * 当前推荐会话 ID；null 表示会话尚未建立或已降级为本地预览。
+   * 曝光上报必须带它，否则服务端无法把曝光归到同一次推荐快照上。
+   */
+  sessionId?: string | null;
   /** 数据来源标记，决定是否渲染降级提示。 */
   source: FeedSource;
   /** 首屏推荐请求进行中；与追加翻页分离以便差异化 UI 反馈。 */
