@@ -4,7 +4,7 @@
  * @description 对 (experiment, userId) 计算稳定哈希落入 [0,100) 区间：低于 traffic 阈值进 control 门，否则按 variants 顺序取模分桶。traffic 缺失/NaN 兜底为 100%，未注册实验恒返 control——保证脏配置不产生随机行为或异常。
  */
 import { Inject, Injectable } from "@nestjs/common";
-import { floorMod, javaStringHashCode } from "../../common/utils/java-hash";
+import { assignVariant } from "../../recommend/experiment/experiment-bucket";
 import { REDIS, RedisClient } from "../../redis/redis.provider";
 
 const EXPERIMENT_PREFIX = "rec:ab:experiment:";
@@ -51,36 +51,7 @@ export class AdminExperimentService {
     userId: number,
   ): Promise<string> {
     const config = await this.redis.hgetall(EXPERIMENT_PREFIX + experimentName);
-    if (config == null || Object.keys(config).length === 0) {
-      return "control";
-    }
-    const variantsCsv = String(config.variants ?? "control");
-    const variants = variantsCsv.split(",");
-    if (variants.length === 0) {
-      return "control";
-    }
-    const firstVariant = variants[0];
-    // 上方 length===0 已返回，此处守卫仅为满足 noUncheckedIndexedAccess。
-    if (firstVariant == null) {
-      return "control";
-    }
-    // traffic 是外部可写配置：Number() 对非数字不抛错而是产生 NaN，NaN 比较会使 hash >= NaN 恒为假、
-    // 所有用户绕过 control 门；非有限值时按默认 100 处理（与 Java 解析失败的兜底语义一致）。
-    const rawTraffic = Number(String(config.traffic ?? "100"));
-    const traffic = Number.isFinite(rawTraffic) ? rawTraffic : 100;
-    const hash = floorMod(
-      javaStringHashCode(experimentName + ":" + userId),
-      10000,
-    );
-    if (hash >= traffic * 100) {
-      return firstVariant;
-    }
-    const variantIndex = floorMod(hash, variants.length);
-    const variant = variants[variantIndex];
-    // floorMod 结果恒在 [0, variants.length)，守卫仅为满足 noUncheckedIndexedAccess。
-    if (variant == null) {
-      return "control";
-    }
-    return variant.trim();
+    // 分桶规则与推荐链路共享同一纯函数，避免管理端和在线覆盖口径漂移。
+    return assignVariant(experimentName, userId, config);
   }
 }

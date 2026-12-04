@@ -13,6 +13,7 @@ import type { RerankedNote } from "../../recommend/rerank/rerank.service";
 import { RerankService } from "../../recommend/rerank/rerank.service";
 import type { RedisClient } from "../../redis/redis.provider";
 import { SeenFilterService } from "../../recommend/seen/seen-filter.service";
+import { ExposureLoggerService } from "../../recommend/exposure/exposure-logger.service";
 import { CommentRepository } from "../../social/repository/comment.repository";
 import { LikeRepository } from "../../social/repository/like.repository";
 import type { User } from "../../user/domain/user";
@@ -106,6 +107,10 @@ describe("FeedServiceTest", () => {
       redis as unknown as RedisClient,
       itemAssembler,
       new SeenFilterService(redis as unknown as RedisClient),
+      // 曝光落库是旁路事实：单测只验证调用不发生异常，不触达真实 PostgreSQL。
+      {
+        logPage: vi.fn(async () => 0),
+      } as unknown as ExposureLoggerService,
     );
   });
 

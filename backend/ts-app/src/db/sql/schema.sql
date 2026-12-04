@@ -436,3 +436,18 @@ CREATE INDEX IF NOT EXISTS idx_search_clicked_note ON search_query(clicked_note)
 CREATE INDEX IF NOT EXISTS idx_message_related_note ON user_message(related_note_id);
 CREATE INDEX IF NOT EXISTS idx_report_user ON note_report(user_id);
 CREATE INDEX IF NOT EXISTS idx_report_processed_by ON note_report(processed_by);
+
+-- Feed 曝光事实表，与 Flyway V5 保持一致（新库直建 schema，旧库走迁移）。
+CREATE TABLE IF NOT EXISTS feed_exposure (
+    id          BIGSERIAL PRIMARY KEY,
+    user_id     BIGINT NOT NULL,
+    session_id  VARCHAR(64) NOT NULL,
+    note_id     BIGINT NOT NULL,
+    position    INT NOT NULL DEFAULT 0,
+    experiment  VARCHAR(64) NOT NULL DEFAULT '',
+    bucket      VARCHAR(32) NOT NULL DEFAULT 'control',
+    exposed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_feed_exposure_user_time ON feed_exposure(user_id, exposed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feed_exposure_exp_bucket_time ON feed_exposure(experiment, bucket, exposed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feed_exposure_note_time ON feed_exposure(note_id, exposed_at DESC);

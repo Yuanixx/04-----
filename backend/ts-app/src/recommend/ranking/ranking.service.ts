@@ -6,6 +6,7 @@
 import { Injectable } from "@nestjs/common";
 import { mapWithConcurrency } from "../../common/utils/concurrency";
 import { RecommendationConfigService } from "../config/recommendation-config.service";
+import { ExperimentAssignmentService } from "../experiment/experiment-assignment.service";
 import { FeatureExtractor } from "../feature/feature-extractor";
 import type { CandidateResult } from "../recall/recall-orchestrator";
 
@@ -62,6 +63,7 @@ export class RankingService {
   constructor(
     private readonly featureExtractor: FeatureExtractor,
     private readonly runtimeConfig: RecommendationConfigService,
+    private readonly experimentAssignment: ExperimentAssignmentService,
   ) {}
 
   /**
@@ -110,7 +112,7 @@ export class RankingService {
       fineFeatures,
     );
 
-    const weights = await this.loadFusionWeights();
+    const weights = await this.loadFusionWeights(userId);
     const results: RankedNote[] = [];
     for (let i = 0; i < topCandidates.length && i < multiScores.length; i++) {
       const scores = multiScores[i];
@@ -140,7 +142,16 @@ export class RankingService {
     return product;
   }
 
-  private async loadFusionWeights(): Promise<Readonly<FusionWeights>> {
+  /**
+   * 读取六目标融合权重：实验变体覆盖优先，其次运行时配置，最后默认权重。
+   *
+   * <p>覆盖键为 `{target}Weight`（如 `ctrWeight`），由实验 Hash 的
+   * `override:{bucket}:{target}Weight` 提供；非有限值或负值回退默认权重，
+   * 因此脏实验配置不会让几何平均变成 NaN。
+   */
+  private async loadFusionWeights(
+    userId: number | null,
+  ): Promise<Readonly<FusionWeights>> {
     const weights: FusionWeights = {
       ctr: 0,
       like: 0,
@@ -151,11 +162,18 @@ export class RankingService {
     };
     let total = 0.0;
     for (const target of RankingService.TARGETS) {
-      let value = await this.runtimeConfig.getDouble(
-        "ranking",
+      const override = await this.experimentAssignment.getOverride(
+        "feed",
+        userId,
         target + "Weight",
-        RankingService.DEFAULT_WEIGHTS[target],
       );
+      let value =
+        override ??
+        (await this.runtimeConfig.getDouble(
+          "ranking",
+          target + "Weight",
+          RankingService.DEFAULT_WEIGHTS[target],
+        ));
       if (!Number.isFinite(value) || value < 0) {
         value = RankingService.DEFAULT_WEIGHTS[target];
       }

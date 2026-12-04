@@ -20,6 +20,8 @@ import { FeatureExtractor } from "./feature/feature-extractor";
 import { RankingService } from "./ranking/ranking.service";
 import { RerankService } from "./rerank/rerank.service";
 import { SeenFilterService } from "./seen/seen-filter.service";
+import { ExperimentAssignmentService } from "./experiment/experiment-assignment.service";
+import { ExposureLoggerService } from "./exposure/exposure-logger.service";
 import { VectorIndexService } from "./embedding/vector-index.service";
 import { NoteRepository } from "./repository/note.repository";
 import { NoteTagRepository } from "./repository/note-tag.repository";
@@ -57,6 +59,9 @@ import { NoteEmbeddingRepository } from "./repository/note-embedding.repository"
     RerankService,
     // 已看过滤：布隆过滤器优先，RedisBloom 缺失时回退精确 Set。
     SeenFilterService,
+    // 实验分桶与曝光落库：分桶驱动排序权重覆盖，曝光行带 experiment/bucket。
+    ExperimentAssignmentService,
+    ExposureLoggerService,
     // 向量写入：pgvector upsert + Redis 副本 + 用户候选缓存。
     VectorIndexService,
     {
@@ -84,7 +89,7 @@ import { NoteEmbeddingRepository } from "./repository/note-embedding.repository"
       ],
     },
   ],
-  // 仅暴露六个门面（编排/排序/重排/向量写入/配置/已看过滤），通道与仓储细节不外泄。
+  // 仅暴露七个门面（编排/排序/重排/向量写入/配置/已看过滤/曝光），通道与仓储细节不外泄。
   exports: [
     RecallOrchestrator,
     RankingService,
@@ -92,6 +97,7 @@ import { NoteEmbeddingRepository } from "./repository/note-embedding.repository"
     VectorIndexService,
     RecommendationConfigService,
     SeenFilterService,
+    ExposureLoggerService,
   ],
 })
 export class RecommendModule {}

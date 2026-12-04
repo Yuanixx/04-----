@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RecommendationConfigService } from "../config/recommendation-config.service";
+import type { ExperimentAssignmentService } from "../experiment/experiment-assignment.service";
 import type { FeatureExtractor } from "../feature/feature-extractor";
 import type { CandidateResult } from "../recall/recall-orchestrator";
 import { RankingService } from "./ranking.service";
@@ -32,7 +33,11 @@ describe("RankingServiceTest", () => {
       score: 0.8,
       sourceChannel: "hot",
     };
-    const service = new RankingService(featureExtractor, runtimeConfig);
+    const service = new RankingService(
+      featureExtractor,
+      runtimeConfig,
+      noExperiment(),
+    );
 
     const result = await service.rank(null, [candidate]);
 
@@ -74,7 +79,11 @@ describe("RankingServiceTest", () => {
       { noteId: 41, score: 0.8, sourceChannel: "hot" },
       { noteId: 42, score: 0.7, sourceChannel: "tag" },
     ];
-    const service = new RankingService(featureExtractor, runtimeConfig);
+    const service = new RankingService(
+      featureExtractor,
+      runtimeConfig,
+      noExperiment(),
+    );
 
     const result = await service.rank(7, candidates);
 
@@ -105,13 +114,55 @@ describe("RankingServiceTest", () => {
       score: 0.8,
       sourceChannel: "hot",
     };
-    const service = new RankingService(featureExtractor, runtimeConfig);
+    const service = new RankingService(
+      featureExtractor,
+      runtimeConfig,
+      noExperiment(),
+    );
 
     const result = await service.rank(null, [candidate]);
 
     expect(result).toHaveLength(1);
     expect(Number.isFinite(result[0].finalScore)).toBe(true);
     expect(result[0].finalScore).toBeGreaterThan(0);
+  });
+
+  // 测试点：融合权重必须按 targetWeight 键查询实验覆盖，覆盖值优先于运行时配置。
+  // 预置：实验对 ctrWeight 返回 0.5、其余返回 null；fetch 拒绝；
+  // 步骤：rank(7, [noteId=42])；
+  // 预期：6 个目标各查一次覆盖（作用域 feed），且分数仍有限为正——
+  // 覆盖只是权重来源之一，不能破坏几何平均。
+  it("consultsExperimentOverridesForEveryFusionWeight", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    const featureExtractor = {
+      extractCoarseFeatures: vi.fn(async () => [new Float32Array(50)]),
+      extractFineFeatures: vi.fn(async () => [new Float32Array(500)]),
+      readNoteStats: vi.fn(async () => ({})),
+    } as unknown as FeatureExtractor;
+    const getOverride = vi.fn(async (_scope: string, _userId: number, key: string) =>
+      key === "ctrWeight" ? 0.5 : null,
+    );
+    const service = new RankingService(
+      featureExtractor,
+      defaultRuntime(),
+      { getOverride } as unknown as ExperimentAssignmentService,
+    );
+
+    const result = await service.rank(7, [
+      { noteId: 42, score: 0.8, sourceChannel: "hot" },
+    ]);
+
+    expect(getOverride).toHaveBeenCalledTimes(6);
+    expect(getOverride.mock.calls.map((call) => call[2]).sort()).toEqual([
+      "collectWeight",
+      "commentWeight",
+      "ctrWeight",
+      "dwellWeight",
+      "likeWeight",
+      "shareWeight",
+    ]);
+    expect(getOverride.mock.calls.every((call) => call[0] === "feed")).toBe(true);
+    expect(Number.isFinite(result[0]?.finalScore)).toBe(true);
   });
 });
 
@@ -123,4 +174,11 @@ function defaultRuntime(): RecommendationConfigService {
         defaultValue,
     ),
   } as unknown as RecommendationConfigService;
+}
+
+/** 未进入任何实验：所有覆盖查询返回 null，权重完全取自运行时配置。 */
+function noExperiment(): ExperimentAssignmentService {
+  return {
+    getOverride: vi.fn(async () => null),
+  } as unknown as ExperimentAssignmentService;
 }

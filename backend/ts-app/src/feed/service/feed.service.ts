@@ -15,6 +15,7 @@ import { RecallOrchestrator } from "../../recommend/recall/recall-orchestrator";
 import type { RerankedNote } from "../../recommend/rerank/rerank.service";
 import { RerankService } from "../../recommend/rerank/rerank.service";
 import { SeenFilterService } from "../../recommend/seen/seen-filter.service";
+import { ExposureLoggerService } from "../../recommend/exposure/exposure-logger.service";
 import type { RedisClient } from "../../redis/redis.provider";
 import { REDIS } from "../../redis/redis.provider";
 import { FeedItemAssembler } from "./feed-item-assembler";
@@ -72,6 +73,7 @@ export class FeedService {
     @Inject(REDIS) private readonly redis: RedisClient,
     private readonly feedItemAssembler: FeedItemAssembler,
     private readonly seenFilter: SeenFilterService,
+    private readonly exposureLogger: ExposureLoggerService,
   ) {}
 
   /**
@@ -143,6 +145,12 @@ export class FeedService {
 
     const items = await this.feedItemAssembler.assemble(page);
     await this.markSeen(sid, userId, items);
+    // 曝光事实独立于已看过滤：写入 experiment/bucket 供离线 A/B 分析，失败只告警。
+    await this.exposureLogger.logPage(
+      userId,
+      sid,
+      items.map((item) => item.noteId),
+    );
 
     const nextCursor = hasMore ? String(offset + page.length) : null;
     const totalTime = Date.now() - start;
