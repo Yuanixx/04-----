@@ -158,10 +158,10 @@ jobs:
         run: docker compose -f infra/mlops/docker-compose.ci.yml -p recsys-mlops-ci down -v --remove-orphans
 
   search-es:
-    # 搜索全栈联调：真实 PostgreSQL + pgvector、Redis、Elasticsearch 9.1 与 Kafka，
-    # 迁移后以 APP_ELASTICSEARCH_ENABLED=true 启动后端，先跑读路径黑盒验收，
-    # 再跑「管理端改状态 → note_status_changed → 消费者 → ES 索引」写路径验收，
-    # 含坏事件死信、毒丸重放与停放（见 verify_es_kafka.py 文件头说明）。
+    # 搜索全栈联调：真实 PostgreSQL + pgvector、Redis、Elasticsearch 9.1 与 Kafka。
+    # 顺序：播种 ADMIN → 读路径验收（发布→审核→搜索命中→计数→驳回剔除）→
+    # 写路径验收（Kafka 消费者建/删索引、坏事件死信、毒丸重放与停放）。
+    # 索引不再由脚本直接写 ES：真实消费者的 note_status_changed(PENDING) 会立即驱逐文档。
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -228,11 +228,6 @@ jobs:
               assert properties[field]["type"] == "text", (field, properties[field])
           print("notes index mapping ok")
           PY
-      - name: Run Elasticsearch search acceptance
-        run: >-
-          python3 tests/acceptance/search-es/verify_es.py
-          --api-base-url http://127.0.0.1:8082
-          --es-url http://127.0.0.1:9200 --timeout 90
       - name: Seed ADMIN account
         run: |
           # 先走真实注册拿到 BCrypt 口令哈希，再用 SQL 提升角色：
@@ -249,6 +244,11 @@ jobs:
             psql -U recsys -d recsys -tAc "SELECT role FROM cc_user WHERE email = '$ADMIN_SMOKE_EMAIL';" | tr -d '[:space:]')
           echo "seeded role: $role"
           test "$role" = "ADMIN"
+      - name: Run Elasticsearch search acceptance
+        run: >-
+          python3 tests/acceptance/search-es/verify_es.py
+          --api-base-url http://127.0.0.1:8082
+          --es-url http://127.0.0.1:9200 --timeout 90
       - name: Run search index Kafka acceptance
         run: |
           python3 tests/acceptance/search-es/verify_es_kafka.py \
