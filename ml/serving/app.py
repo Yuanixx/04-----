@@ -33,6 +33,13 @@ except ImportError:
     xgb = None
     HAS_XGB = False
 
+# bundle 清单模块在容器里与 app.py 同目录（Dockerfile 显式 COPY）；
+# 从仓库根以 PYTHONPATH=ml 运行时走 scripts 包。两条路径指向同一份实现。
+try:
+    from bundle_manifest import BUNDLE_MANIFEST_FILE, verify_manifest
+except ImportError:  # pragma: no cover - 本地开发路径
+    from scripts.bundle_manifest import BUNDLE_MANIFEST_FILE, verify_manifest
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -73,6 +80,15 @@ ARTIFACT_METADATA_FILE = "artifact_metadata.json"
 ALLOW_SYNTHETIC_SMOKE_MODEL = os.environ.get(
     "ALLOW_SYNTHETIC_SMOKE_MODEL", "false"
 ).lower() in {"1", "true", "yes"}
+
+# 生产部署必须打开：缺少 bundle_manifest.json 视为不可加载。默认关闭只是为了兼容
+# 尚未锁定的本地/历史 bundle，CI 的 serving 验收显式设置为 true。
+REQUIRE_BUNDLE_MANIFEST = os.environ.get(
+    "REQUIRE_BUNDLE_MANIFEST", "false"
+).lower() in {"1", "true", "yes"}
+
+# 各模型槽位实际加载的 bundle 指纹，由 /health 暴露，便于与训练 run / MLflow 对账。
+bundle_sha256s = {"coarse": "", "fine": ""}
 
 # 静态演示系数没有针对当前 bundle 拟合，输出不能解释为生产已校准概率。
 CALIBRATE_COARSE_A = 2.0
@@ -130,7 +146,7 @@ class FineResponse(BaseModel):
 
 
 class HealthResponse(BaseModel):
-    """健康响应，暴露模型就绪状态与特征维度。"""
+    """健康响应，暴露模型就绪状态、特征维度与 bundle 指纹。"""
 
     status: str
     coarse_model_loaded: bool
@@ -138,6 +154,7 @@ class HealthResponse(BaseModel):
     model_name: dict
     model_version: dict
     feature_dim: dict
+    bundle_sha256: dict
 
 
 class CalibrateResponse(BaseModel):
@@ -213,6 +230,39 @@ def _load_artifact_metadata(model_path: str) -> dict:
     return metadata
 
 
+def _enforce_bundle_manifest(
+    bundle_dir: str, expected_dim: int, expected_contract: str | None
+) -> str:
+    """校验 bundle 清单，返回 bundle_sha256；不一致时抛错使该模型不加载。
+
+    <p>清单存在时做全量校验：文件集合、逐文件大小/哈希、bundle 指纹、契约维度与版本。
+    清单缺失时按 ``REQUIRE_BUNDLE_MANIFEST`` 决定：生产为 true 直接拒绝，否则只告警，
+    兼容尚未锁定的本地/历史 bundle。
+
+    Args:
+        bundle_dir: 单个模型的 bundle 目录（含 bundle_manifest.json）。
+        expected_dim: serving 契约要求的特征维度。
+        expected_contract: serving 契约要求的特征契约版本；粗排为 None。
+
+    Returns:
+        bundle 指纹；未锁定时返回空串。
+    """
+    manifest_path = os.path.join(bundle_dir, BUNDLE_MANIFEST_FILE)
+    if not os.path.exists(manifest_path):
+        if REQUIRE_BUNDLE_MANIFEST:
+            raise ValueError(
+                f"缺少 {BUNDLE_MANIFEST_FILE}，拒绝加载未锁定 bundle: {bundle_dir}"
+            )
+        logger.warning("bundle 未锁定（缺少 %s）: %s", BUNDLE_MANIFEST_FILE, bundle_dir)
+        return ""
+    manifest = verify_manifest(
+        bundle_dir,
+        expected_dim=expected_dim,
+        expected_contract=expected_contract,
+    )
+    return str(manifest.get("bundle_sha256", ""))
+
+
 def load_xgboost(model_dir: str) -> None:
     """依次校验 metadata/schema/模型维度后加载 50D XGBoost 粗排 bundle。
 
@@ -233,6 +283,10 @@ def load_xgboost(model_dir: str) -> None:
     try:
         metadata = _load_artifact_metadata(xgb_path)
         _validate_feature_schema(schema_path, metadata, EXPECTED_COARSE_FEATURE_DIM)
+        # 制品锁定：模型文件、schema、metadata 必须与训练产出的清单逐字节一致。
+        bundle_sha = _enforce_bundle_manifest(
+            os.path.dirname(xgb_path), EXPECTED_COARSE_FEATURE_DIM, None
+        )
         candidate_model = xgb.Booster()
         candidate_model.load_model(xgb_path)
         model_dim = int(candidate_model.num_features())
@@ -244,6 +298,7 @@ def load_xgboost(model_dir: str) -> None:
         coarse_feature_dim = EXPECTED_COARSE_FEATURE_DIM
         coarse_model_name = str(metadata.get("model_name", coarse_model_name))
         model_versions["coarse"] = str(metadata.get("version", "unknown"))
+        bundle_sha256s["coarse"] = bundle_sha
         logger.info(f"粗排模型加载成功，维度 {coarse_feature_dim}，路径 {xgb_path}")
     except Exception as e:
         logger.error(f"粗排模型加载失败: {e}")
@@ -275,6 +330,12 @@ def load_onnx(model_dir: str) -> None:
             EXPECTED_FINE_FEATURE_DIM,
             EXPECTED_FINE_CONTRACT_VERSION,
         )
+        # 精排还要核对契约版本，避免旧契约（如 fine-hash-v1）模型被当作 fine-v2 加载。
+        bundle_sha = _enforce_bundle_manifest(
+            os.path.dirname(onnx_path),
+            EXPECTED_FINE_FEATURE_DIM,
+            EXPECTED_FINE_CONTRACT_VERSION,
+        )
         candidate_model = ort.InferenceSession(onnx_path)
         # batch 可为符号维度，但特征维必须是静态 500，Serving 才能拒绝错位向量。
         input_meta = candidate_model.get_inputs()[0]
@@ -297,6 +358,7 @@ def load_onnx(model_dir: str) -> None:
         fine_feature_dim = EXPECTED_FINE_FEATURE_DIM
         fine_model_name = str(metadata.get("model_name", fine_model_name))
         model_versions["fine"] = str(metadata.get("version", "unknown"))
+        bundle_sha256s["fine"] = bundle_sha
         logger.info(f"精排模型加载成功，维度 {fine_feature_dim}，路径 {onnx_path}")
     except Exception as e:
         logger.error(f"精排模型加载失败: {e}")
@@ -334,6 +396,7 @@ async def health() -> HealthResponse:
         model_name={"coarse": coarse_model_name, "fine": fine_model_name},
         model_version=model_versions,
         feature_dim={"coarse": coarse_feature_dim, "fine": fine_feature_dim},
+        bundle_sha256=dict(bundle_sha256s),
     )
 
 

@@ -15,6 +15,10 @@ RUN pip install --no-cache-dir -r requirements.txt \
 
 COPY --chown=recsys:recsys serving/app.py ./app.py
 
+# bundle 清单校验与训练侧共用同一份实现：发布时 lock_bundle.py 生成，
+# 服务启动时重算；镜像里与 app.py 同目录，import 走顶层模块。
+COPY --chown=recsys:recsys scripts/bundle_manifest.py ./bundle_manifest.py
+
 USER recsys
 
 EXPOSE 8000

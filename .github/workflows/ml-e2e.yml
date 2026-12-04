@@ -226,6 +226,46 @@ jobs:
               print(f"{name}: users={users.shape} notes={notes.shape} model={metadata['model_name']}")
           PY
 
+      - name: Lock model bundles
+        # 制品锁定：把训练产出的模型文件、特征契约、数据指纹写进 bundle_manifest.json。
+        # 之后 serving 启动会重算，不一致就拒绝加载该模型。
+        run: |
+          python ml/scripts/lock_bundle.py \
+            --bundle "$MODEL_DIR/xgb" \
+            --model-file coarse_model.json \
+            --data-manifest "$FIXTURE_DIR/fixture_manifest.json"
+          python ml/scripts/lock_bundle.py \
+            --bundle "$MODEL_DIR/dcnv2" \
+            --model-file dcnv2_model.onnx \
+            --data-manifest "$FIXTURE_DIR/fixture_manifest.json"
+
+      - name: Assert locked bundles verify and tampering is rejected
+        run: |
+          # 维度从契约常量读取，避免在 workflow 里再抄一份 50/500。
+          COARSE_DIM=$(python -c "from scripts.baseline_data import COARSE_DIM; print(COARSE_DIM)")
+          FINE_DIM=$(python -c "from scripts.baseline_data import FINE_DIM; print(FINE_DIM)")
+          python ml/scripts/lock_bundle.py --bundle "$MODEL_DIR/xgb" \
+            --verify --expected-dim "$COARSE_DIM" --model-file coarse_model.json
+          python ml/scripts/lock_bundle.py --bundle "$MODEL_DIR/dcnv2" \
+            --verify --expected-dim "$FINE_DIM" --expected-contract fine-v2 \
+            --model-file dcnv2_model.onnx
+          python - <<'PY'
+          import os, pathlib, shutil, subprocess, sys, tempfile
+          source = pathlib.Path(os.environ["MODEL_DIR"]) / "dcnv2"
+          target = pathlib.Path(tempfile.mkdtemp()) / "dcnv2"
+          shutil.copytree(source, target)
+          model = target / "dcnv2_model.onnx"
+          payload = bytearray(model.read_bytes())
+          payload[-1] ^= 0xFF
+          model.write_bytes(bytes(payload))
+          result = subprocess.run(
+              [sys.executable, "ml/scripts/lock_bundle.py", "--bundle", str(target), "--verify"],
+              capture_output=True, text=True,
+          )
+          assert result.returncode == 1, f"篡改后的 bundle 仍通过校验: {result.stdout} {result.stderr}"
+          print("篡改被拒绝:", result.stderr.strip())
+          PY
+
       - name: Offline shadow/canary evaluation
         continue-on-error: true
         run: |
@@ -262,11 +302,24 @@ jobs:
           docker build -f ml/serving/Dockerfile -t recsys-ml-serving:e2e ml
           docker run -d --name recsys-ml-serving-e2e -p 18000:8000 \
             -e ALLOW_SYNTHETIC_SMOKE_MODEL=false \
+            -e REQUIRE_BUNDLE_MANIFEST=true \
             -v "$MODEL_DIR/xgb:/models/xgb:ro" \
             -v "$MODEL_DIR/dcnv2:/models/dcnv2:ro" \
             recsys-ml-serving:e2e
           python tests/acceptance/ml-serving/verify_serving.py \
             --base-url http://127.0.0.1:18000 --timeout 90 --require-fine
+
+      - name: Assert serving reports locked bundle digests
+        run: |
+          python - <<'PY'
+          import json, urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:18000/health", timeout=5) as response:
+              health = json.load(response)
+          digests = health.get("bundle_sha256") or {}
+          assert digests.get("coarse"), "粗排未报告 bundle 指纹（可能未加载清单）"
+          assert digests.get("fine"), "精排未报告 bundle 指纹（可能未加载清单）"
+          print("bundle digests:", json.dumps(digests))
+          PY
 
       - name: Serving logs
         if: failure()
@@ -285,5 +338,6 @@ jobs:
             .ci/evidence
             .ci/models/*/artifact_metadata.json
             .ci/models/*/feature_schema.json
+            .ci/models/*/bundle_manifest.json
             .ci/fixture/fixture_manifest.json
           if-no-files-found: warn

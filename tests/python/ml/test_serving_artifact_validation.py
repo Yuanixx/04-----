@@ -128,3 +128,91 @@ def test_validate_features_rejects_wrong_dim_before_batch_check():
         _validate_features(features, 2, "粗排")
     assert exc.value.status_code == 400
     assert "维度" in exc.value.detail
+
+
+def _write_locked_bundle(tmp_path, contract="fine-v2", dim=2):
+    """在临时目录构造一个已锁定的 bundle，返回 (目录, 清单)。"""
+    from scripts.bundle_manifest import build_manifest, write_manifest
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    names = ["a", "b"][:dim]
+    (bundle / "feature_schema.json").write_text(
+        json.dumps(
+            {
+                "feature_dim": dim,
+                "feature_names": names,
+                "feature_contract_version": contract,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bundle / "artifact_metadata.json").write_text(
+        json.dumps(
+            {
+                "model_name": "demo_fine",
+                "version": "2",
+                "feature_names": names,
+                "stats": {"num_features": dim},
+                "feature_contract_version": contract,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bundle / "model.onnx").write_bytes(b"opaque-onnx")
+    manifest = build_manifest(bundle)
+    write_manifest(manifest, bundle / "bundle_manifest.json")
+    return bundle, manifest
+
+
+def test_enforce_bundle_manifest_rejects_unlocked_bundle_when_strict(
+    tmp_path, monkeypatch
+):
+    """测试点：生产开关打开后，缺少清单的 bundle 必须拒绝加载。
+
+    预置：空目录 + REQUIRE_BUNDLE_MANIFEST=true；步骤：调用 _enforce_bundle_manifest；
+    预期：抛 ValueError 且提到清单文件名。默认允许未锁定只是开发便利，
+    部署时若静默放行，制品锁定就形同虚设。
+    """
+    import serving.app as app_module
+
+    monkeypatch.setattr(app_module, "REQUIRE_BUNDLE_MANIFEST", True)
+
+    with pytest.raises(ValueError, match="bundle_manifest"):
+        app_module._enforce_bundle_manifest(str(tmp_path), 2, "fine-v2")
+
+
+def test_enforce_bundle_manifest_returns_digest_then_rejects_tampering(
+    tmp_path, monkeypatch
+):
+    """测试点：已锁定 bundle 返回指纹；模型文件被替换后拒绝加载。
+
+    预置：2 维 fine-v2 的已锁定 bundle；步骤：先校验（应返回清单指纹），
+    再改写模型文件后校验（应抛错）；预期：前者等于 bundle_sha256，后者失败。
+    """
+    import serving.app as app_module
+
+    bundle, manifest = _write_locked_bundle(tmp_path)
+    monkeypatch.setattr(app_module, "REQUIRE_BUNDLE_MANIFEST", True)
+
+    digest = app_module._enforce_bundle_manifest(str(bundle), 2, "fine-v2")
+    assert digest == manifest["bundle_sha256"]
+
+    (bundle / "model.onnx").write_bytes(b"tampered-onnx")
+    with pytest.raises(ValueError):
+        app_module._enforce_bundle_manifest(str(bundle), 2, "fine-v2")
+
+
+def test_enforce_bundle_manifest_rejects_contract_drift(tmp_path, monkeypatch):
+    """测试点：清单契约版本与 serving 期望不一致时必须拒绝。
+
+    预置：锁定为 fine-v2 的 bundle；步骤：以 fine-hash-v2 期望校验；
+    预期：抛 ValueError。旧契约模型即使维度相同也不能被当作新契约加载。
+    """
+    import serving.app as app_module
+
+    bundle, _ = _write_locked_bundle(tmp_path)
+    monkeypatch.setattr(app_module, "REQUIRE_BUNDLE_MANIFEST", True)
+
+    with pytest.raises(ValueError, match="契约版本"):
+        app_module._enforce_bundle_manifest(str(bundle), 2, "fine-hash-v2")

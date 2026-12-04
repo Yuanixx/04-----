@@ -81,7 +81,7 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 2. ✅ **幂等事实落库**：`(user_id, event_id)` 唯一索引 + `ON CONFLICT DO NOTHING`；`source` 区分 `PAGE`（返回即候选）与 `CLIENT`（可视确认），训练只读 CLIENT。
 3. ✅ **行为归因**：`backend/scripts/export_training_events.py` 按「不晚于互动且最近一次 CLIENT 曝光、窗口 ≤86400s」归因；没有曝光前置的互动按类型丢弃并计数，不进入正样本。
 4. ✅ **PIT 训练样本**：`events.jsonl`/`notes.jsonl`/`manifest.json` 逐字节确定，接 `pit_join.py` 生成只用曝光前特征的样本；CI 断言同时存在 view 负样本与归因正标签。
-5. ⬜ **锁定模型制品**：bundle 记录数据 hash、模型 hash、特征契约和版本；后端只接受允许的模型/契约版本。
+5. 🔶 **锁定模型制品**：`bundle_manifest.json` 记录逐文件 sha256、特征契约、数据指纹与 `bundle_sha256`；serving 启动重算，`REQUIRE_BUNDLE_MANIFEST=true` 时缺清单或任何不一致都拒绝加载，`/health` 暴露指纹供对账。CI 串联锁定 → 校验 → 篡改必失败 → 强校验启动（待远端 run 证据）。
 6. ⬜ **完成发布门禁**：离线分群指标通过后先 shadow，再 canary，人工审批后才能设置 `champion`。
 
 完成标准：
