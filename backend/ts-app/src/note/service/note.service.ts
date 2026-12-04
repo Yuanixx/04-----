@@ -412,9 +412,10 @@ export class NoteService {
       .execute();
   }
 
-  /** 尽力发送 note_created（对应 Java topic 名与事件结构）。 */
+  /** 尽力发送 note_created（对应 Java topic 名与事件结构）；不阻塞发布请求，broker 不可用时只告警。 */
   private async publishNoteCreated(note: NoteRow): Promise<void> {
-    await this.kafkaPublisher.send("note_created", String(note.id), {
+    // fire-and-forget：与 Java KafkaTemplate.send 一致，投递延迟不得进入用户请求耗时。
+    void this.kafkaPublisher.send("note_created", String(note.id), {
       noteId: note.id,
       userId: note.user_id,
       status: note.status,
@@ -424,7 +425,7 @@ export class NoteService {
 
   /** 尽力发送状态事件，以 noteId 为 key 保持同一笔记在 Kafka 分区内有序。 */
   private async publishStatusChanged(note: NoteRow): Promise<void> {
-    await this.kafkaPublisher.send("note_status_changed", String(note.id), {
+    void this.kafkaPublisher.send("note_status_changed", String(note.id), {
       noteId: note.id,
       userId: note.user_id,
       status: note.status,

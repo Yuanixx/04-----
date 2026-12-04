@@ -331,8 +331,8 @@ export class FavoriteService {
       console.warn(`KafkaTemplate unavailable, skipped event topic=${topic}`);
       return;
     }
-    // fire-and-forget：await 以捕获序列化等同步错误，但不重试、不进 DLQ。
-    await this.kafkaPublisher.send(topic, key, payload);
+    // fire-and-forget：与 Java KafkaTemplate 一致，broker 延迟不计入用户请求耗时。
+    void this.kafkaPublisher.send(topic, key, payload);
   }
 
   /** 提交后同步 Redis 标量收藏计数（绝对 count）；Redis 失败被吞掉，但随后仍尝试发送事件。 */

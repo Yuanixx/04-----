@@ -132,7 +132,8 @@ export class AdminNoteService {
       return;
     }
     // 以 String(noteId) 作消息 key：同一笔记的事件落入同一分区，保证下游按序消费。
-    await this.kafkaPublisher.send("note_status_changed", String(noteId), {
+    // fire-and-forget：审核动作的响应耗时不受 broker 可用性影响。
+    void this.kafkaPublisher.send("note_status_changed", String(noteId), {
       noteId,
       status,
     });

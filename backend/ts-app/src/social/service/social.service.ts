@@ -294,7 +294,8 @@ export class SocialService {
       console.warn(`KafkaTemplate unavailable, skipped event topic=${topic}`);
       return;
     }
-    await this.kafkaPublisher.send(topic, key, payload);
+    // fire-and-forget：与 Java KafkaTemplate 一致，broker 延迟不计入用户请求耗时。
+    void this.kafkaPublisher.send(topic, key, payload);
   }
 
   /** 提交后同步点赞成员集合和绝对计数；Redis 失败被吞掉，但随后仍尝试发送事件。 */
