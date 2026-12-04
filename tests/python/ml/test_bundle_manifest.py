@@ -213,3 +213,32 @@ def test_build_manifest_requires_core_contract_files(tmp_path):
 
     with pytest.raises(ValueError):
         build_manifest(bundle)
+
+
+def test_read_contract_accepts_version_on_only_one_side(tmp_path):
+    """测试点：契约版本只写在 schema（或只写在 metadata）时按现有的一侧记录。
+
+    预置：仅 schema 带 coarse-v1、metadata 不带（历史粗排制品的真实形态）；
+    步骤：read_contract；预期：返回 coarse-v1 而不是报错。两边都写且不一致时
+    仍必须报错——那说明文件来自不同次训练。
+    """
+    bundle = make_bundle(tmp_path, contract=None)
+    schema = json.loads(
+        (bundle / "feature_schema.json").read_text(encoding="utf-8")
+    )
+    schema["feature_contract_version"] = "coarse-v1"
+    (bundle / "feature_schema.json").write_text(
+        json.dumps(schema), encoding="utf-8"
+    )
+
+    assert read_contract(bundle)["feature_contract_version"] == "coarse-v1"
+
+    metadata = json.loads(
+        (bundle / "artifact_metadata.json").read_text(encoding="utf-8")
+    )
+    metadata["feature_contract_version"] = "fine-v2"
+    (bundle / "artifact_metadata.json").write_text(
+        json.dumps(metadata), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="契约版本"):
+        read_contract(bundle)

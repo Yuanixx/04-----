@@ -80,13 +80,20 @@ def read_contract(bundle: Path | str) -> dict[str, Any]:
 
     schema_contract = schema.get("feature_contract_version")
     metadata_contract = metadata.get("feature_contract_version")
-    if schema_contract != metadata_contract:
+    # 契约版本允许只写在一边：粗排 xgb 制品历史上只写 schema，精排两边都写。
+    # 只有「两边都写了且不一致」才是真冲突——那种情况说明文件来自不同次训练。
+    if (
+        schema_contract is not None
+        and metadata_contract is not None
+        and schema_contract != metadata_contract
+    ):
         raise ValueError("feature_schema 与 artifact_metadata 的契约版本不一致")
+    contract_version = schema_contract if schema_contract is not None else metadata_contract
 
     canonical_names = json.dumps(names, ensure_ascii=False, separators=(",", ":"))
     return {
         "feature_dim": dim,
-        "feature_contract_version": schema_contract,
+        "feature_contract_version": contract_version,
         "feature_names_sha256": hashlib.sha256(
             canonical_names.encode("utf-8")
         ).hexdigest(),
