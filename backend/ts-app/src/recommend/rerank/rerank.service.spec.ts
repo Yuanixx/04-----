@@ -13,8 +13,9 @@ import { RerankService } from "./rerank.service";
  */
 describe("RerankServiceTest", () => {
   // 共享夹具：Redis 画像默认空、配置恒返默认值；各用例按需覆写 mock 返回值。
+  const smembers = vi.fn(async (): Promise<string[]> => []);
   const redis = {
-    smembers: vi.fn(async () => []),
+    smembers,
     hget: vi.fn(async () => null),
     lrange: vi.fn(async () => []),
   } as unknown as RedisClient;
@@ -118,6 +119,69 @@ describe("RerankServiceTest", () => {
     expect(noteTagRepository.findByNoteIdIn).toHaveBeenCalledWith([1, 2, 3]);
     // 选择顺序 1→3→2：第 2 步 note3 与已选集合相似度为 0 而 note2 为 1。
     expect(result.map((r) => r.noteId)).toEqual([1, 3, 2]);
+  });
+
+  // 测试点：同作者上限应作用于整批结果（默认每作者最多 2 条）。
+  // 预置：5 条候选全部来自同一作者、类目互不相同；步骤：rerank；
+  // 预期：只保留前 2 条——疲劳控制按作者累计计数，而不是只看相邻项。
+  it("capsTotalNotesPerAuthorAcrossTheWholeBatch", async () => {
+    // 清空标签夹具：上一用例写入的共享标签会改变 MMR 相似度，干扰本用例的排序前提。
+    noteTagRepository.findByNoteIdIn.mockResolvedValue([] as never);
+    findAllById.mockResolvedValue(
+      Array.from({ length: 5 }, (_, i) => ({
+        ...note(i + 1, "APPROVED", "PUBLIC"),
+        user_id: 500,
+      })),
+    );
+    const ranked: RankedNote[] = [1, 2, 3, 4, 5].map((id) => rankedNote(id));
+
+    const result = await createService().rerank(ranked, 9, "session", 20);
+
+    expect(result.map((r) => r.noteId)).toEqual([1, 2]);
+  });
+
+  // 测试点：同类目上限按最近 5 条已选窗口生效（默认 2 条）。
+  // 预置：6 条候选同属类目 77、作者各不相同；步骤：rerank；
+  // 预期：只保留前 2 条，其余被类目窗口拦截。
+  it("capsSameCategoryWithinTheSlidingWindow", async () => {
+    findAllById.mockResolvedValue(
+      Array.from({ length: 6 }, (_, i) => ({
+        ...note(i + 1, "APPROVED", "PUBLIC"),
+        category_id: 77,
+        user_id: 900 + i,
+      })),
+    );
+    const ranked: RankedNote[] = [1, 2, 3, 4, 5, 6].map((id) => rankedNote(id));
+
+    const result = await createService().rerank(ranked, 9, "session", 20);
+
+    expect(result.map((r) => r.noteId)).toEqual([1, 2]);
+  });
+
+  // 测试点：已读笔记必须在重排阶段被剔除（Redis 已读集合为事实源）。
+  // 预置：read_notes 命中笔记 1；步骤：rerank；预期：结果不含 1。
+  it("filtersNotesAlreadyReadByTheUser", async () => {
+    findAllById.mockResolvedValue([
+      note(1, "APPROVED", "PUBLIC"),
+      note(2, "APPROVED", "PUBLIC"),
+    ]);
+    smembers.mockResolvedValueOnce(["1"]);
+    const ranked: RankedNote[] = [1, 2].map((id) => rankedNote(id));
+
+    const result = await createService().rerank(ranked, 9, "session", 20);
+
+    expect(result.map((r) => r.noteId)).toEqual([2]);
+  });
+
+  // 测试点：新鲜度权重必须是真数学半衰期 0.5^(age/halfLife)。
+  // 预置：半衰期 24h；步骤：取 0/24/48/72 小时的权重；
+  // 预期：1 / 0.5 / 0.25 / 0.125，负年龄钳为 0。
+  it("appliesMathematicalHalfLifeDecay", () => {
+    expect(RerankService.freshnessWeight(0, 24)).toBeCloseTo(1.0, 6);
+    expect(RerankService.freshnessWeight(24, 24)).toBeCloseTo(0.5, 6);
+    expect(RerankService.freshnessWeight(48, 24)).toBeCloseTo(0.25, 6);
+    expect(RerankService.freshnessWeight(72, 24)).toBeCloseTo(0.125, 6);
+    expect(RerankService.freshnessWeight(-10, 24)).toBeCloseTo(1.0, 6);
   });
 });
 

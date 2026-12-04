@@ -13,7 +13,14 @@
 
 /** 召回通道标识，与 recall orchestrator 注册的通道一一对应，新增通道需同步 DEFAULT_RECALL_CHANNELS。 */
 export type RecallChannelId =
-  "hot" | "vector" | "follow" | "new_note" | "tag" | "itemcf" | "explore";
+  | "hot"
+  | "vector"
+  | "semantic"
+  | "follow"
+  | "new_note"
+  | "tag"
+  | "itemcf"
+  | "explore";
 
 /** 单个召回通道的运行参数：候选上限、超时与粗排融合权重由 rerank 消费。 */
 export interface RecallChannelConfig {
@@ -98,6 +105,7 @@ export interface AppConfig {
 const DEFAULT_RECALL_CHANNELS: Record<RecallChannelId, RecallChannelConfig> = {
   hot: { enabled: true, maxCandidates: 50, timeoutMs: 200, weight: 1.0 },
   vector: { enabled: true, maxCandidates: 200, timeoutMs: 500, weight: 1.0 },
+  semantic: { enabled: true, maxCandidates: 100, timeoutMs: 300, weight: 0.9 },
   follow: { enabled: true, maxCandidates: 50, timeoutMs: 200, weight: 0.8 },
   new_note: { enabled: true, maxCandidates: 50, timeoutMs: 200, weight: 0.6 },
   tag: { enabled: true, maxCandidates: 100, timeoutMs: 200, weight: 0.7 },
