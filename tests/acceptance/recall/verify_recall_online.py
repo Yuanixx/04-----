@@ -32,6 +32,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -148,6 +149,7 @@ def load_fixture(fixture_dir: Path) -> tuple[list[dict[str, Any]], int]:
         raise ValueError("fixture 笔记或用户为空")
 
     interacted: set[int] = set()
+    author_by_note: dict[int, int] = {}
     header: list[str] | None = None
     for line in interactions_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -158,12 +160,39 @@ def load_fixture(fixture_dir: Path) -> tuple[list[dict[str, Any]], int]:
             continue
         row = dict(zip(header, fields))
         raw = row.get("note_id", "")
-        if raw.strip().isdigit():
-            interacted.add(int(raw))
+        if not raw.strip().isdigit():
+            continue
+        note_id = int(raw)
+        interacted.add(note_id)
+        author = row.get("author_id", "").strip()
+        if author.isdigit():
+            author_by_note[note_id] = int(author)
     if not interacted:
         raise ValueError("interactions.csv 里没有可用的 note_id")
 
-    selected = [row for row in notes if int(row["note_id"]) in interacted]
+    # notes.jsonl 只保存 note_id/created_at_ms/category_id/tags/status，
+    # 作者必须从 interactions.csv 反查；否则所有笔记都落在同一作者身上，
+    # 会被重排的作者上限（默认 2）截断成两三条，制造假的“召回不足”。
+    selected: list[dict[str, Any]] = []
+    for row in notes:
+        note_id = int(row["note_id"])
+        if note_id not in interacted:
+            continue
+        created_ms = row.get("created_at_ms")
+        created_at = (
+            datetime.fromtimestamp(int(created_ms) / 1000.0, tz=timezone.utc)
+            if created_ms is not None
+            else None
+        )
+        tags = [str(tag) for tag in row.get("tags") or []]
+        selected.append(
+            {
+                **row,
+                "author_id": author_by_note.get(note_id, DEFAULT_EXPECTED_USER_ID),
+                "created_at": created_at,
+                "content": " ".join(tags),
+            }
+        )
     return selected, len(users)
 
 
