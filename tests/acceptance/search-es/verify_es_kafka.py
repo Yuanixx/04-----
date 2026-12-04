@@ -171,11 +171,12 @@ class KafkaCli:
                 + completed.stderr.decode("utf-8", "replace")[-400:]
             )
 
-    def consume(self, topic: str, max_messages: int = 100, idle_ms: int = 2000) -> list[str]:
+    def consume(self, topic: str, max_messages: int = 200, idle_ms: int = 8000) -> list[str]:
         """从最早位置读取 topic 内至多 max_messages 条消息，空闲 idle_ms 后退出。
 
         不指定消费组：每次调用都从最早位置重读，等价于“查看当前 topic 全量内容”，
-        不会推进 recsys-search 消费组的位移。
+        不会推进 recsys-search 消费组的位移。idle_ms 必须留够 JVM 启动 + 首次拉取的
+        时间，否则会读到空列表而误判消息不存在。
         """
         command = [
             *self.prefix,
@@ -193,14 +194,20 @@ class KafkaCli:
         completed = subprocess.run(
             command,
             capture_output=True,
-            timeout=120,
+            timeout=180,
             check=False,
         )
-        # 读满 max_messages 或空闲超时都会退出，returncode 不可作为成功判据。
+        # 读满 max_messages 或空闲超时都会退出，returncode 不可作为成功判据；
+        # 但 stderr 必须保留：连不上 broker / topic 不存在时只有它能说明原因。
         text = completed.stdout.decode("utf-8", "replace")
-        return [line for line in text.splitlines() if line.strip()]
+        lines = [line for line in text.splitlines() if line.strip()]
+        if not lines:
+            detail = completed.stderr.decode("utf-8", "replace").strip()
+            if detail:
+                print(f"kafka-console-consumer[{topic}] empty: {detail[-300:]}", file=sys.stderr)
+        return lines
 
-    def envelopes(self, topic: str, idle_ms: int = 2000) -> list[dict[str, Any]]:
+    def envelopes(self, topic: str, idle_ms: int = 8000) -> list[dict[str, Any]]:
         """把 topic 内容解析成 JSON 信封列表，非 JSON 行丢弃。"""
         parsed: list[dict[str, Any]] = []
         for line in self.consume(topic, idle_ms=idle_ms):

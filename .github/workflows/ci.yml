@@ -255,7 +255,7 @@ jobs:
             --api-base-url http://127.0.0.1:8082 \
             --es-url http://127.0.0.1:9200 \
             --kafka-cli "docker compose -f infra/docker/docker-compose.yml -p recsys-search-ci exec -T kafka" \
-            --timeout 90
+            --timeout 150
       - name: Backend and Elasticsearch logs
         if: failure()
         run: |
