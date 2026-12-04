@@ -41,6 +41,22 @@ services:
       timeout: 3s
       retries: 5
 
+  # 可选：带 RedisBloom 的 Redis Stack。默认不启动（profile=bloom），
+  # 只有显式 `docker compose --profile bloom up -d redis-bloom` 并设置 REDIS_PORT=6380 时，
+  # 已看过滤才会走 BF.* 布隆过滤器；否则 SeenFilterService 自动回退精确 Set。
+  redis-bloom:
+    image: redis/redis-stack-server:7.4.0-v1
+    profiles: ["bloom"]
+    ports:
+      - "127.0.0.1:${REDIS_BLOOM_PORT:-6380}:6379"
+    volumes:
+      - redis_bloom_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
   elasticsearch:
     image: elasticsearch:8.12.0
     environment:
@@ -132,5 +148,6 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  redis_bloom_data:
   es_data:
   minio_data:

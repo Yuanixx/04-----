@@ -5,6 +5,7 @@ import type { NoteEntity } from "../repository/note.repository";
 import { NoteRepository } from "../repository/note.repository";
 import { NoteTagRepository } from "../repository/note-tag.repository";
 import type { RankedNote } from "../ranking/ranking.service";
+import { SeenFilterService } from "../seen/seen-filter.service";
 import { RerankService } from "./rerank.service";
 
 /**
@@ -41,13 +42,15 @@ describe("RerankServiceTest", () => {
     getLongList,
   } as unknown as RecommendationConfigService;
 
-  /** 每个用例新建服务实例，避免 mock 状态互相污染。 */
+  /** 每个用例新建服务实例，避免 mock 状态互相污染。已看过滤器共用同一 Redis 替身：替身没有 call，
+   * 能力探测失败后自动走精确 Set 回退，正好覆盖 RedisBloom 缺失时的降级路径。 */
   function createService(): RerankService {
     return new RerankService(
       redis,
       noteRepository,
       noteTagRepository,
       runtimeConfig,
+      new SeenFilterService(redis),
     );
   }
 

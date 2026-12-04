@@ -19,6 +19,7 @@ import { NewNoteRecall } from "./recall/new-note-recall";
 import { FeatureExtractor } from "./feature/feature-extractor";
 import { RankingService } from "./ranking/ranking.service";
 import { RerankService } from "./rerank/rerank.service";
+import { SeenFilterService } from "./seen/seen-filter.service";
 import { VectorIndexService } from "./embedding/vector-index.service";
 import { NoteRepository } from "./repository/note.repository";
 import { NoteTagRepository } from "./repository/note-tag.repository";
@@ -54,6 +55,8 @@ import { NoteEmbeddingRepository } from "./repository/note-embedding.repository"
     FeatureExtractor,
     RankingService,
     RerankService,
+    // 已看过滤：布隆过滤器优先，RedisBloom 缺失时回退精确 Set。
+    SeenFilterService,
     // 向量写入：pgvector upsert + Redis 副本 + 用户候选缓存。
     VectorIndexService,
     {
@@ -81,13 +84,14 @@ import { NoteEmbeddingRepository } from "./repository/note-embedding.repository"
       ],
     },
   ],
-  // 仅暴露五个门面（编排/排序/重排/向量写入/配置），通道与仓储细节不外泄。
+  // 仅暴露六个门面（编排/排序/重排/向量写入/配置/已看过滤），通道与仓储细节不外泄。
   exports: [
     RecallOrchestrator,
     RankingService,
     RerankService,
     VectorIndexService,
     RecommendationConfigService,
+    SeenFilterService,
   ],
 })
 export class RecommendModule {}

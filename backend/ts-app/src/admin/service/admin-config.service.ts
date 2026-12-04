@@ -143,17 +143,24 @@ export class AdminConfigService {
     // 每个 section 序列化为 JSON 字符串（Hash value 只能存字符串），
     // 编码阶段顺带拒绝空白 key 与不可序列化的值，避免写进半个坏配置。
     const encoded = encodeConfig(config);
+    // 变更前快照：PostgreSQL 历史写失败时用它把 Redis 恢复到一致状态。
+    const previous = await this.readRawConfig();
     // 先分配全局单调版本号（Lua 原子自增）；失败则整体中止，不产生半写状态。
     const version = await this.nextConfigVersion();
     // 第一步写 Redis：Lua 内 DEL+HSET 原子替换，读方不会看到空配置窗口。
     await this.replaceConfig(encoded);
-    // 第二步写 PostgreSQL 历史：与 Redis 无共享事务，属既有显式语义——
-    // 若此处失败，线上配置已生效但历史缺一条记录，版本号出现空洞但不影响正确性。
+    // 第二步写 PostgreSQL 历史：与 Redis 无共享事务。失败时不能留下"线上已生效但无历史"
+    // 的不可审计状态，因此补偿回滚 Redis 并告警，再把错误抛给调用方。
     const snapshot = serializeSnapshot(config);
-    await this.executor.update(
-      "INSERT INTO config_history (config_key, config, version) VALUES (?, ?::jsonb, ?)",
-      [CONFIG_KEY, snapshot, version],
-    );
+    try {
+      await this.executor.update(
+        "INSERT INTO config_history (config_key, config, version) VALUES (?, ?::jsonb, ?)",
+        [CONFIG_KEY, snapshot, version],
+      );
+    } catch (err) {
+      await this.compensateFailedHistoryWrite(previous, "update", version, err);
+      throw err;
+    }
     // 提交后打运营日志：版本号 + 变更涉及的 section 名，便于事后排查。
     console.info(
       `Config updated: version=${version}, keys=${Object.keys(config)}`,
@@ -195,16 +202,67 @@ export class AdminConfigService {
     // 回滚不是原地改历史，而是把旧快照内容作为新版本再次上线：
     // 历史链保持只追加（append-only），可完整审计"何时从哪个版本回滚"。
     const encoded = encodeConfig(restored);
+    const previous = await this.readRawConfig();
     const rollbackVersion = await this.nextConfigVersion();
     await this.replaceConfig(encoded);
     // 历史表写入快照原文 snapshot（而非重新序列化结果），保证字节级一致。
-    await this.executor.update(
-      "INSERT INTO config_history (config_key, config, version) VALUES (?, ?::jsonb, ?)",
-      [CONFIG_KEY, snapshot, rollbackVersion],
-    );
+    // 与 updateConfig 同一补偿语义：历史写失败则把 Redis 恢复回滚前内容。
+    try {
+      await this.executor.update(
+        "INSERT INTO config_history (config_key, config, version) VALUES (?, ?::jsonb, ?)",
+        [CONFIG_KEY, snapshot, rollbackVersion],
+      );
+    } catch (err) {
+      await this.compensateFailedHistoryWrite(
+        previous,
+        "rollback",
+        rollbackVersion,
+        err,
+      );
+      throw err;
+    }
     console.info(
       `Config rollback created version=${rollbackVersion} from targetVersion=${version}, restored keys=${Object.keys(restored)}`,
     );
+  }
+
+  /** 读取 Redis 当前配置原文（field → JSON 字符串），用于失败补偿。 */
+  private async readRawConfig(): Promise<Record<string, string>> {
+    const raw = await this.redis.hgetall(CONFIG_KEY);
+    return raw ?? {};
+  }
+
+  /**
+   * 历史写失败后的补偿：把 Redis 恢复到变更前内容并输出结构化告警。
+   *
+   * <p>补偿成功时线上配置与历史表重新一致，版本号会出现一个空洞（单调不回退，可接受）；
+   * 补偿失败说明 Redis 已生效但历史缺失，属于需要人工介入的不一致状态，
+   * 用 `[ALERT][CRITICAL]` 前缀告警，让日志采集侧可以直接按前缀配置告警规则。
+   */
+  private async compensateFailedHistoryWrite(
+    previous: Record<string, string>,
+    operation: string,
+    version: number,
+    cause: unknown,
+  ): Promise<void> {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    try {
+      if (Object.keys(previous).length === 0) {
+        // 变更前没有在线配置：补偿就是删掉本次写入的 Hash，读方回退到内置默认值。
+        await this.redis.del(CONFIG_KEY);
+      } else {
+        await this.replaceConfig(previous);
+      }
+      console.error(
+        `[ALERT] config ${operation} history write failed, redis restored to previous content: version=${version}, cause=${reason}`,
+      );
+    } catch (rollbackErr) {
+      const rollbackReason =
+        rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+      console.error(
+        `[ALERT][CRITICAL] config ${operation} compensation failed, redis and config_history are inconsistent: version=${version}, cause=${reason}, compensationError=${rollbackReason}`,
+      );
+    }
   }
 
   /**

@@ -12,6 +12,7 @@ import { RankingService } from "../../recommend/ranking/ranking.service";
 import type { RerankedNote } from "../../recommend/rerank/rerank.service";
 import { RerankService } from "../../recommend/rerank/rerank.service";
 import type { RedisClient } from "../../redis/redis.provider";
+import { SeenFilterService } from "../../recommend/seen/seen-filter.service";
 import { CommentRepository } from "../../social/repository/comment.repository";
 import { LikeRepository } from "../../social/repository/like.repository";
 import type { User } from "../../user/domain/user";
@@ -104,6 +105,7 @@ describe("FeedServiceTest", () => {
       rerankService as unknown as RerankService,
       redis as unknown as RedisClient,
       itemAssembler,
+      new SeenFilterService(redis as unknown as RedisClient),
     );
   });
 

@@ -13,6 +13,7 @@ import type { NoteEntity } from "../repository/note.repository";
 import { NoteRepository } from "../repository/note.repository";
 import { NoteTagRepository } from "../repository/note-tag.repository";
 import type { RankedNote } from "../ranking/ranking.service";
+import { SeenFilterService } from "../seen/seen-filter.service";
 
 /** 推荐链路最终输出单元：保留笔记 ID、重排后分数和解释性元数据。 */
 export interface RerankedNote {
@@ -40,6 +41,7 @@ export class RerankService {
     private readonly noteRepository: NoteRepository,
     private readonly noteTagRepository: NoteTagRepository,
     private readonly runtimeConfig: RecommendationConfigService,
+    private readonly seenFilter: SeenFilterService,
   ) {}
 
   /**
@@ -54,7 +56,12 @@ export class RerankService {
   ): Promise<RerankedNote[]> {
     if (ranked.length === 0) return [];
 
-    const readNotes = await this.getReadNotes(userId);
+    // 已看过滤走 SeenFilterService：优先布隆过滤器（跨设备长期记忆），模块不可用时回退精确 Set。
+    const noteIds = ranked.map((r) => r.noteId);
+    const readNotes = await this.seenFilter.readSeenSubset(
+      userId,
+      noteIds.filter((id) => id != null),
+    );
     const hiddenCats = await this.getHiddenCats(userId);
     const hiddenAuthors = await this.getHiddenAuthors(userId);
     const freshHalfLife = await this.getFreshnessHalfLife(userId);
@@ -85,7 +92,6 @@ export class RerankService {
       RerankService.DEFAULT_MAX_SAME_CATEGORY,
     );
 
-    const noteIds = ranked.map((r) => r.noteId);
     const noteMap = new Map<number, NoteEntity>();
     for (const n of await this.noteRepository.findAllById(
       noteIds.filter((id) => id != null),
@@ -296,17 +302,6 @@ export class RerankService {
       note.status === RerankService.APPROVED &&
       note.visibility === RerankService.PUBLIC
     );
-  }
-
-  private async getReadNotes(userId: number | null): Promise<Set<number>> {
-    try {
-      const members = await this.redis.smembers(
-        "user:" + userId + ":read_notes",
-      );
-      return parseLongSet(members);
-    } catch {
-      return new Set();
-    }
   }
 
   private async getHiddenCats(userId: number | null): Promise<Set<number>> {

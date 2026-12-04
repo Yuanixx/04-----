@@ -14,6 +14,7 @@ import { RankingService } from "../../recommend/ranking/ranking.service";
 import { RecallOrchestrator } from "../../recommend/recall/recall-orchestrator";
 import type { RerankedNote } from "../../recommend/rerank/rerank.service";
 import { RerankService } from "../../recommend/rerank/rerank.service";
+import { SeenFilterService } from "../../recommend/seen/seen-filter.service";
 import type { RedisClient } from "../../redis/redis.provider";
 import { REDIS } from "../../redis/redis.provider";
 import { FeedItemAssembler } from "./feed-item-assembler";
@@ -70,6 +71,7 @@ export class FeedService {
     private readonly rerankService: RerankService,
     @Inject(REDIS) private readonly redis: RedisClient,
     private readonly feedItemAssembler: FeedItemAssembler,
+    private readonly seenFilter: SeenFilterService,
   ) {}
 
   /**
@@ -347,7 +349,7 @@ export class FeedService {
     );
   }
 
-  /** 记录本页曝光到 session seen + 用户 read_notes，供重排去重。 */
+  /** 记录本页曝光到 session seen + 用户级已看存储，供重排去重。 */
   private async markSeen(
     sessionId: string,
     userId: number | null,
@@ -357,15 +359,14 @@ export class FeedService {
       return;
     }
     const seenKey = "feed:session:" + sessionId + ":seen";
-    const ids = items.map((item) => String(item.noteId));
-    if (ids.length > 0) {
-      await this.redis.sadd(seenKey, ...ids);
+    const noteIds = items.map((item) => item.noteId);
+    if (noteIds.length > 0) {
+      // 会话内已看是精确 Set，负责同一 session 的翻页去重（30 分钟随会话过期）。
+      await this.redis.sadd(seenKey, ...noteIds.map((id) => String(id)));
       await this.redis.expire(seenKey, FeedService.SESSION_TTL_MINUTES * 60);
+      // 用户级已看交给 SeenFilterService：精确 Set 48h + 可用时的布隆过滤器长期记忆。
       if (userId != null && userId > 0) {
-        const userSeen = "user:" + userId + ":read_notes";
-        await this.redis.sadd(userSeen, ...ids);
-        // read_notes 去重窗口保留 48 小时，过期后同一笔记允许再次进入推荐（与 Java 基线一致）。
-        await this.redis.expire(userSeen, 48 * 3600);
+        await this.seenFilter.markSeen(userId, noteIds);
       }
     }
   }
