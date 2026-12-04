@@ -44,9 +44,9 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 
 | 范围 | 状态 | 当前事实 |
 |---|---|---|
-| TS 后端（NestJS） | 可构建 | `backend/ts-app`：36 个 spec / 192 tests 全部通过，`tsc --noEmit` 0 错误；认证、内容、社交、Feed、推荐、搜索和运营均有实现 |
-| 推荐在线链路 | 可运行基线 | Session → 八路召回 → 50D 粗排 → 500D 精排 → 重排 → 快照分页 |
-| 推荐训练 | 工程基线 | XGBoost、SVD、Two-Tower、DCN-V2 脚本存在；SVD/Two-Tower 已按时间切分且只用明确正反馈拟合 |
+| TS 后端（NestJS） | 可构建 | `backend/ts-app`：`tsc --noEmit` 0 错误，spec 数量与通过数以 CI `backend-ts` 为准；认证、内容、社交、Feed、推荐、搜索和运营均有实现 |
+| 推荐在线链路 | 可运行基线 | Session → 八路召回 → 50D 粗排 → 500D 精排 → 重排 → 快照分页；向量召回读离线训练并导出的 `two-tower-v1` 空间，CI `recall-two-tower` 验收全链 |
+| 推荐训练 | 工程基线 | XGBoost、SVD、Two-Tower、DCN-V2 脚本存在；SVD/Two-Tower 已按时间切分且只用明确正反馈拟合；`export_recall_index.py` 把训练产物写成 pgvector 空间 |
 | 模型服务 | 可降级 | FastAPI coarse/fine 契约存在；模型不可用时后端使用确定性 fallback |
 | Web | 可构建 | Next.js production build 通过；真实 cursor 分页已接入，仍有 demo fallback 和真实联调缺口 |
 | Admin | 可构建 | typecheck、11 个 Vitest 和 Vite build 通过；live 浏览器门禁未固化 |
@@ -62,6 +62,7 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 - 同一后端实例内，并发首屏只构建一次 Feed 快照。
 - 排序特征的图片数和标签改为批量 SQL，不再逐候选查询。
 - pgvector 瞬时写入失败不再永久关闭本进程写入；事件重放可再次执行幂等 upsert。
+- 在线不再生成 128 维哈希占位向量：`note_embedding`/`user_embedding` 只由离线脚本（语义空间、双塔空间）写入，向量召回按 `model_name + model_version` 严格隔离读取，缺数据时降级而不是混算。
 - Follow/Explore 和 freshness 时间语义已修正，匿名搜索不再写共享个人历史。
 - Web 使用同源 API 构建，首页消费 Feed cursor；静态预览不再伪造真实详情链接。
 

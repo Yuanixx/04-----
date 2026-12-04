@@ -3,8 +3,9 @@
  * @brief 排序服务：粗排+精排分数的加权几何平均融合与多层降级。
  * @description 降级链：ML serving 不可达→确定性启发式；批量响应破损（分数数<候选数）→整批回退不丢候选；运行时权重 NaN/负值→回退默认权重。不变量：任何异常组合下每条候选都得到有限且为正的 finalScore，顺序确定不随机。
  */
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable } from "@nestjs/common";
 import { mapWithConcurrency } from "../../common/utils/concurrency";
+import { APP_CONFIG, type AppConfig } from "../../config/app-config";
 import { RecommendationConfigService } from "../config/recommendation-config.service";
 import { ExperimentAssignmentService } from "../experiment/experiment-assignment.service";
 import { FeatureExtractor } from "../feature/feature-extractor";
@@ -64,7 +65,19 @@ export class RankingService {
     private readonly featureExtractor: FeatureExtractor,
     private readonly runtimeConfig: RecommendationConfigService,
     private readonly experimentAssignment: ExperimentAssignmentService,
+    @Inject(APP_CONFIG) private readonly appConfig: AppConfig,
   ) {}
+
+  /**
+   * 把 serving 相对路径拼成绝对地址。
+   *
+   * <p>Node 的 fetch 不接受相对 URL（浏览器才按页面 base 解析），此前直接传相对路径会让
+   * 每次模型调用都以 "Failed to parse URL" 落到兜底分支——模型服务永远不会被真正调用。
+   * 这里统一用 appConfig 的基地址拼接，超时与降级逻辑不变。
+   */
+  private modelUrl(path: string): string {
+    return this.appConfig.ml.servingUrl + path;
+  }
 
   /**
    * 排序主入口：先为全部召回候选构造 50 维特征，按粗排分截取最多 500 条；再构造 500 维精排特征，
@@ -195,7 +208,7 @@ export class RankingService {
     features: Float32Array[],
   ): Promise<number[]> {
     try {
-      const body = (await this.postJson(RankingService.COARSE_URL, {
+      const body = (await this.postJson(this.modelUrl(RankingService.COARSE_URL), {
         features: features.map((f) => Array.from(f)),
       })) as Record<string, unknown> | null;
       if (
@@ -222,7 +235,7 @@ export class RankingService {
     features: Float32Array[],
   ): Promise<Record<string, number>[]> {
     try {
-      const body = (await this.postJson(RankingService.FINE_URL, {
+      const body = (await this.postJson(this.modelUrl(RankingService.FINE_URL), {
         features: features.map((f) => Array.from(f)),
       })) as Record<string, unknown> | null;
       if (body != null) {

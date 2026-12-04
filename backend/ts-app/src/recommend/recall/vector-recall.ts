@@ -1,14 +1,19 @@
 /**
  * @file vector-recall.ts
- * @brief 向量召回通道：pgvector 相似检索 + Redis 副本 + 数据库新鲜度三级降级。
- * @description 优先 pgvector ANN，其次 Redis 向量副本，最后 findTop30ByStatusAndVisibilityOrderByCreatedAtDesc 新鲜度兜底——降级查询强制 APPROVED+PUBLIC，防止降级路径泄露不可推荐笔记。
+ * @brief 向量召回通道：训练空间的 pgvector 近邻 → 种子近邻 → 热门池 → 新鲜度四级降级。
+ * @description 主路径只读离线训练并导出的双塔空间（默认 two-tower-v1），user 与 note 向量必须同空间；用户没有向量时退到同一空间的 item-to-item 种子近邻，仍无结果才用 Redis 热门池与数据库新鲜度兜底。所有降级查询都强制 APPROVED+PUBLIC，任一层失败不向编排器抛异常。
  */
 import { Inject, Injectable } from "@nestjs/common";
 import { parseLongStrict } from "../common/parsers";
-import { DB, type Db, sql } from "../../db/kysely";
 import type { RedisClient } from "../../redis/redis.provider";
 import { REDIS } from "../../redis/redis.provider";
 import { NoteRepository } from "../repository/note.repository";
+import {
+  AnnRepository,
+  type AnnNeighbour,
+} from "../retrieval/ann-repository";
+import { RetrievalSpacesService } from "../retrieval/retrieval-spaces.service";
+import type { RetrievalSpace } from "../retrieval/retrieval-space";
 import type {
   RecallChannel,
   RecallContext,
@@ -16,16 +21,14 @@ import type {
 } from "./recall-channel";
 
 /**
- * 按 pgvector、用户向量缓存、热门集合和数据库新鲜度的顺序执行多级向量召回。
+ * 向量召回通道。
  *
- * 首选路径要求用户与笔记向量使用相同模型名和版本，并只返回已审核的公开笔记；
- * PostgreSQL 查询失败或尚未初始化向量表时会降级到 Redis。Redis 的用户 ZSET 与热门
- * ZSET 都不可用时，最终从关系库读取最近笔记并按 72 小时窗口计算时效分。
- * 任一层失败不会向编排器抛出异常。
+ * <p>顺序设计意图：前两级在同一个训练空间内做真正的相似度计算，分数可比；
+ * 后两级只在“没有任何向量证据”时保证 Feed 有内容，分数经固定缩放后不会压过前两级。
+ * `rec:vector:user:*` 这类没有写入方的缓存层已被移除，避免假装存在一层真实缓存。
  */
 @Injectable()
 export class VectorRecall implements RecallChannel {
-  private static readonly VECTOR_CACHE_PREFIX = "rec:vector:user:";
   private static readonly FALLBACK_HOT_KEY = "rec:hot:last_24h";
   private static readonly FALLBACK_BASE = 0.3;
   private static readonly FALLBACK_SCORE_SCALE = 1.0 / 1000.0;
@@ -36,101 +39,70 @@ export class VectorRecall implements RecallChannel {
   constructor(
     @Inject(REDIS) private readonly redis: RedisClient,
     private readonly noteRepository: NoteRepository,
-    @Inject(DB) private readonly db: Db,
+    private readonly annRepository: AnnRepository,
+    private readonly spaces: RetrievalSpacesService,
   ) {}
 
   channelId(): string {
     return "vector";
   }
 
-  /** 在候选预算内返回第一个可用数据源的结果；基础设施异常时为空列表。 */
+  /** 按训练空间近邻、热门池、数据库新鲜度的顺序返回候选；基础设施异常时为空列表。 */
   async recall(ctx: RecallContext): Promise<RecallResult[]> {
+    if (ctx.maxCandidates <= 0) return [];
     try {
-      const pgResults = await this.pgvectorRecall(ctx);
-      if (pgResults != null && pgResults.length > 0) {
-        return pgResults.slice(0, ctx.maxCandidates);
-      }
-
-      const cacheKey = VectorRecall.VECTOR_CACHE_PREFIX + ctx.userId;
-      const cached = await this.redis.zrevrange(
-        cacheKey,
-        0,
-        ctx.maxCandidates - 1,
-        "WITHSCORES",
-      );
-      if (cached != null && cached.length > 0) {
-        const results = VectorRecall.sortByScoreDescThenId(cached)
-          .slice(0, ctx.maxCandidates)
-          .map(([member, score]) => ({
-            noteId: parseLongStrict(member),
-            channelId: this.channelId(),
-            score: score != null ? Math.fround(score) : 0.0,
-          }));
-        return results;
-      }
-
-      const hot = await this.redis.zrevrange(
-        VectorRecall.FALLBACK_HOT_KEY,
-        0,
-        ctx.maxCandidates - 1,
-        "WITHSCORES",
-      );
-      if (hot != null && hot.length > 0) {
-        const results = VectorRecall.sortByScoreDescThenId(hot)
-          .slice(0, ctx.maxCandidates)
-          .map(([member, score]) => {
-            const s = score != null ? score : 0.0;
-            return {
-              noteId: parseLongStrict(member),
-              channelId: this.channelId(),
-              score: Math.fround(
-                VectorRecall.FALLBACK_BASE +
-                  s * VectorRecall.FALLBACK_SCORE_SCALE,
-              ),
-            };
-          });
-        return results;
-      }
-
-      return this.recencyFallbackFromDb(ctx);
+      const trained = await this.recallFromTrainedSpace(ctx);
+      if (trained.length > 0) return trained;
+      return await this.recallFromFallbacks(ctx);
     } catch {
       return [];
     }
   }
 
-  /** 在数据库内执行余弦距离排序。返回 null 表示未命中或查询不可用，以便继续尝试缓存。 */
-  private async pgvectorRecall(
+  /** 训练空间内：先用用户向量，再用种子笔记近邻；匿名用户直接跳过（没有可用的向量证据）。 */
+  private async recallFromTrainedSpace(
     ctx: RecallContext,
-  ): Promise<RecallResult[] | null> {
-    try {
-      const rows = await this.db
-        .selectFrom("user_embedding as ue")
-        .innerJoin("note_embedding as ne", (join) =>
-          join
-            .onRef("ne.model_name", "=", "ue.model_name")
-            .onRef("ne.model_version", "=", "ue.model_version"),
-        )
-        .innerJoin("note as n", "n.id", "ne.note_id")
-        .select([
-          "ne.note_id",
-          sql<number>`1 - (ne.embedding <=> ue.embedding)`.as("similarity"),
-        ])
-        .where("ue.user_id", "=", ctx.userId)
-        .where("n.status", "=", VectorRecall.APPROVED)
-        .where("n.visibility", "=", VectorRecall.PUBLIC)
-        .orderBy(sql`ne.embedding <=> ue.embedding`)
-        .orderBy("ne.note_id")
-        .limit(ctx.maxCandidates)
-        .execute();
-      if (rows.length === 0) return null;
-      return rows.map((row) => ({
-        noteId: Number(row.note_id),
-        channelId: this.channelId(),
-        score: Number(row.similarity),
-      }));
-    } catch {
-      return null;
+  ): Promise<RecallResult[]> {
+    if (ctx.userId == null) return [];
+    const space: RetrievalSpace = await this.spaces.vectorSpace();
+    const byUser = await this.annRepository.nearestNotesByUserVector(
+      space,
+      ctx.userId,
+      ctx.maxCandidates,
+    );
+    if (byUser.length > 0) return VectorRecall.toResults(byUser);
+    const bySeed = await this.annRepository.nearestNotesByUserSeed(
+      space,
+      ctx.userId,
+      ctx.maxCandidates,
+    );
+    return VectorRecall.toResults(bySeed);
+  }
+
+  /** 无向量证据时的兜底：Redis 热度池优先，其次数据库最近笔记的时效分。 */
+  private async recallFromFallbacks(
+    ctx: RecallContext,
+  ): Promise<RecallResult[]> {
+    const hot = await this.redis.zrevrange(
+      VectorRecall.FALLBACK_HOT_KEY,
+      0,
+      ctx.maxCandidates - 1,
+      "WITHSCORES",
+    );
+    if (hot != null && hot.length > 0) {
+      return VectorRecall.sortByScoreDescThenId(hot)
+        .slice(0, ctx.maxCandidates)
+        .map(([member, score]) => ({
+          noteId: parseLongStrict(member),
+          channelId: this.channelId(),
+          score: Math.fround(
+            VectorRecall.FALLBACK_BASE +
+              score * VectorRecall.FALLBACK_SCORE_SCALE,
+          ),
+        }));
     }
+
+    return this.recencyFallbackFromDb(ctx);
   }
 
   /** 从关系库构造最后一级候选，只读取公开且审核通过的最近笔记。 */
@@ -164,6 +136,15 @@ export class VectorRecall implements RecallChannel {
     }
     results.sort((a, b) => b.score - a.score);
     return results.slice(0, ctx.maxCandidates);
+  }
+
+  /** 近邻结果加通道标识；分数保留余弦相似度，交给编排器做路内归一化。 */
+  private static toResults(neighbours: readonly AnnNeighbour[]): RecallResult[] {
+    return neighbours.map((neighbour) => ({
+      noteId: neighbour.noteId,
+      channelId: "vector",
+      score: neighbour.similarity,
+    }));
   }
 
   /** 按分数降序、笔记标识升序提供稳定排序，消除同分候选的遍历顺序差异。 */

@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
 import type { SqlExecutor } from "../db/sql-executor";
 import type { NoteTagRepository } from "../note/repository/note-tag.repository";
-import type { VectorIndexService } from "../recommend/embedding/vector-index.service";
 import type { RedisClient } from "../redis/redis.provider";
 import {
   BehaviorEventConsumer,
@@ -14,16 +13,12 @@ import { BehaviorStateProjector } from "./behavior-state-projector";
  * 行为消费者的事实来源、DLQ broker 确认与 manual ack 顺序回归测试
  * （1:1 移植 BehaviorEventConsumerTest.java 的 8 个测试）。ObjectMapper 由真实 JSON.parse
  * 承担；stateProjector 为真实实例 + mock redis/noteTagRepository；consumer 为真实实例 +
- * mock executor/vectorIndexService/dlqSender/ack。只有业务成功或 DLQ 已持久化时才确认原 offset。
+ * mock executor/dlqSender/ack。只有业务成功或 DLQ 已持久化时才确认原 offset。
  */
 describe("BehaviorEventConsumer", () => {
   let mockPipeline: ReturnType<typeof createMockPipeline>;
   let redis: ReturnType<typeof createMockRedis>;
   let executor: ReturnType<typeof createMockExecutor>;
-  let vectorIndexService: {
-    generateDeterministicEmbedding: ReturnType<typeof vi.fn>;
-    writeNoteEmbedding: ReturnType<typeof vi.fn>;
-  };
   let noteTagRepository: { findTagsByNoteId: ReturnType<typeof vi.fn> };
   let dlqSender: {
     send: Mock<(topic: string, value: string) => Promise<unknown>>;
@@ -37,10 +32,6 @@ describe("BehaviorEventConsumer", () => {
     redis = createMockRedis(mockPipeline);
     executor = createMockExecutor();
     executor.update.mockResolvedValue(1);
-    vectorIndexService = {
-      generateDeterministicEmbedding: vi.fn(),
-      writeNoteEmbedding: vi.fn(),
-    };
     noteTagRepository = { findTagsByNoteId: vi.fn() };
     dlqSender = {
       send: vi.fn<(topic: string, value: string) => Promise<unknown>>(),
@@ -55,7 +46,6 @@ describe("BehaviorEventConsumer", () => {
       redis as unknown as RedisClient,
       executor as unknown as SqlExecutor,
       dlqSender,
-      vectorIndexService as unknown as VectorIndexService,
       noteTagRepository as unknown as NoteTagRepository,
     );
   });

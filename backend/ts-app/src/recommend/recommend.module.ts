@@ -1,7 +1,7 @@
 /**
  * @file recommend.module.ts
- * @brief recommend 模块装配：召回/排序/重排/特征/向量服务的注册与导出。
- * @description providers 含编排器、八通道、RankingService/RerankService/FeatureExtractor/VectorIndexService 与配置服务；exports 暴露 Feed 所需协作服务。feature-parity 测试是移植正确性的核心防线。
+ * @brief recommend 模块装配：召回/排序/重排/特征/向量近邻的注册与导出。
+ * @description providers 含编排器、八通道、AnnRepository/RetrievalSpacesService、RankingService/RerankService/FeatureExtractor 与配置服务；exports 暴露 Feed 所需协作服务。向量表只由离线导出脚本写入，在线链路只读。
  */
 import { Module } from "@nestjs/common";
 import { RecommendationConfigService } from "./config/recommendation-config.service";
@@ -22,14 +22,14 @@ import { RerankService } from "./rerank/rerank.service";
 import { SeenFilterService } from "./seen/seen-filter.service";
 import { ExperimentAssignmentService } from "./experiment/experiment-assignment.service";
 import { ExposureLoggerService } from "./exposure/exposure-logger.service";
-import { VectorIndexService } from "./embedding/vector-index.service";
+import { AnnRepository } from "./retrieval/ann-repository";
+import { RetrievalSpacesService } from "./retrieval/retrieval-spaces.service";
 import { NoteRepository } from "./repository/note.repository";
 import { NoteTagRepository } from "./repository/note-tag.repository";
 import { NoteImageRepository } from "./repository/note-image.repository";
-import { NoteEmbeddingRepository } from "./repository/note-embedding.repository";
 
 /**
- * 推荐模块（对应 Java recommend-module）。编排、排序、重排与向量写入的 provider 全部注册于此，
+ * 推荐模块（对应 Java recommend-module）。编排、排序、重排与向量近邻的 provider 全部注册于此，
  * 由收尾阶段在 app.module 装配；召回通道以固定顺序经 RECALL_CHANNELS token 多值注入。
  */
 @Module({
@@ -48,11 +48,13 @@ import { NoteEmbeddingRepository } from "./repository/note-embedding.repository"
     NewNoteRecall,
     // 编排器：并发调度八路、路内归一化加权、去重与稳定排序。
     RecallOrchestrator,
-    // 仓储层：笔记/标签/图片/向量四类数据访问。
+    // 向量检索层：空间目录 + pgvector 近邻查询（在线只读，写入方是离线导出脚本）。
+    AnnRepository,
+    RetrievalSpacesService,
+    // 仓储层：笔记/标签/图片三类数据访问。
     NoteRepository,
     NoteTagRepository,
     NoteImageRepository,
-    NoteEmbeddingRepository,
     // 特征与排序链路：特征抽取 → 精排 → 重排。
     FeatureExtractor,
     RankingService,
@@ -62,8 +64,6 @@ import { NoteEmbeddingRepository } from "./repository/note-embedding.repository"
     // 实验分桶与曝光落库：分桶驱动排序权重覆盖，曝光行带 experiment/bucket。
     ExperimentAssignmentService,
     ExposureLoggerService,
-    // 向量写入：pgvector upsert + Redis 副本 + 用户候选缓存。
-    VectorIndexService,
     {
       // 多值注入 token 工厂：按固定顺序组装八路通道，该顺序即编排层的默认遍历顺序。
       provide: RECALL_CHANNELS,
@@ -89,12 +89,11 @@ import { NoteEmbeddingRepository } from "./repository/note-embedding.repository"
       ],
     },
   ],
-  // 仅暴露七个门面（编排/排序/重排/向量写入/配置/已看过滤/曝光），通道与仓储细节不外泄。
+  // 仅暴露六个门面（编排/排序/重排/配置/已看过滤/曝光），通道与近邻细节不外泄。
   exports: [
     RecallOrchestrator,
     RankingService,
     RerankService,
-    VectorIndexService,
     RecommendationConfigService,
     SeenFilterService,
     ExposureLoggerService,

@@ -242,6 +242,122 @@ jobs:
           docker compose -f infra/docker/docker-compose.yml -p recsys-search-ci
           down -v --remove-orphans
 
+  recall-two-tower:
+    # 向量召回全栈：真实 PostgreSQL+pgvector/Redis + 真实后端 + runner 内训练双塔 +
+    # 导出到 note_embedding/user_embedding + 在线 Feed 通道计数断言。
+    # 训练与验收全部在 GitHub Actions 完成，本机不产出模型；
+    # 断言的不是“代码能被调用”，而是“训练出的向量真的落库并被在线召回读到”。
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://127.0.0.1:5432/recsys
+      SPRING_DATASOURCE_USERNAME: recsys
+      SPRING_DATASOURCE_PASSWORD: recsys123
+      SPRING_DATA_REDIS_HOST: 127.0.0.1
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:9092
+      TS_APP_PORT: "8082"
+      JWT_ACCESS_SECRET: ci-recall-access-secret-0123456789ab
+      JWT_REFRESH_SECRET: ci-recall-refresh-secret-0123456789
+      RECALL_DSN: postgresql://recsys:recsys123@127.0.0.1:5432/recsys
+      PYTHONPATH: ${{ github.workspace }}/ml
+      PYTHONDONTWRITEBYTECODE: "1"
+      FIXTURE_DIR: ${{ github.workspace }}/.ci/fixture
+      MODEL_DIR: ${{ github.workspace }}/.ci/models
+      EVIDENCE_DIR: ${{ github.workspace }}/.ci/evidence
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL and Redis
+        run: >-
+          docker compose -f infra/docker/docker-compose.yml -p recsys-recall
+          up -d --wait postgres redis
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: backend/ts-app/package-lock.json
+      - name: Install backend dependencies
+        working-directory: backend/ts-app
+        run: npm ci
+      - name: Apply database migrations
+        working-directory: backend/ts-app
+        run: npm run migrate
+      - name: Build backend
+        working-directory: backend/ts-app
+        run: npm run build
+      - name: Start backend
+        working-directory: backend/ts-app
+        run: |
+          node dist/main.js > /tmp/recsys-backend.log 2>&1 &
+          for attempt in $(seq 1 60); do
+            status=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8082/api/v1/notes?page=0&size=1" || true)
+            if [ -n "$status" ] && [ "$status" != "000" ]; then
+              echo "backend responded with HTTP $status"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "backend did not become reachable"
+          cat /tmp/recsys-backend.log
+          exit 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: ml/requirements-ci.txt
+      - name: Install training dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r ml/requirements-ci.txt
+          python -m pip install torch==2.13.0+cpu --index-url https://download.pytorch.org/whl/cpu
+      - name: Generate deterministic behaviour fixture
+        run: |
+          python ml/scripts/pipeline_fixture.py \
+            --out "$FIXTURE_DIR" --users 240 --notes 480 --days 21 --seed 20261205
+          test -s "$FIXTURE_DIR/interactions.csv"
+      - name: Seed database from the same fixture ids
+        run: |
+          python tests/acceptance/recall/verify_recall_online.py \
+            --phase seed --fixture-dir "$FIXTURE_DIR" --dsn "$RECALL_DSN" \
+            --api-base-url http://127.0.0.1:8082 --ready-timeout 120
+      - name: Train two-tower retrieval
+        run: |
+          python ml/scripts/train_two_tower.py \
+            --interactions "$FIXTURE_DIR/interactions.csv" \
+            --dataset-id pipeline_fixture \
+            --output-dir "$MODEL_DIR/two_tower" \
+            --epochs 5 --batch-size 256
+      - name: Export the trained space into pgvector
+        run: |
+          python ml/scripts/export_recall_index.py \
+            --bundle "$MODEL_DIR/two_tower" \
+            --model-name two-tower-v1 --model-version 1 \
+            --dsn "$RECALL_DSN" --min-coverage 0.95 \
+            --output-dir "$EVIDENCE_DIR"
+      - name: Assert online recall uses the trained space
+        run: |
+          python tests/acceptance/recall/verify_recall_online.py \
+            --phase verify --dsn "$RECALL_DSN" \
+            --api-base-url http://127.0.0.1:8082
+      - name: Upload recall evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recall-index-evidence
+          path: |
+            .ci/evidence
+            .ci/models/two_tower/artifact_metadata.json
+            .ci/models/two_tower/id_mapping.json
+          if-no-files-found: warn
+      - name: Backend logs
+        if: failure()
+        run: tail -n 200 /tmp/recsys-backend.log || true
+      - name: Remove recall test stack
+        if: always()
+        run: >-
+          docker compose -f infra/docker/docker-compose.yml -p recsys-recall
+          down -v --remove-orphans
+
   frontend:
     runs-on: ubuntu-latest
     env:

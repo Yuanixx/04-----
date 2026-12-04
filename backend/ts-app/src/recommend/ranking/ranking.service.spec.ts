@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AppConfig } from "../../config/app-config";
 import { RecommendationConfigService } from "../config/recommendation-config.service";
 import type { ExperimentAssignmentService } from "../experiment/experiment-assignment.service";
 import type { FeatureExtractor } from "../feature/feature-extractor";
@@ -37,6 +38,7 @@ describe("RankingServiceTest", () => {
       featureExtractor,
       runtimeConfig,
       noExperiment(),
+      mlConfig(),
     );
 
     const result = await service.rank(null, [candidate]);
@@ -83,6 +85,7 @@ describe("RankingServiceTest", () => {
       featureExtractor,
       runtimeConfig,
       noExperiment(),
+      mlConfig(),
     );
 
     const result = await service.rank(7, candidates);
@@ -118,6 +121,7 @@ describe("RankingServiceTest", () => {
       featureExtractor,
       runtimeConfig,
       noExperiment(),
+      mlConfig(),
     );
 
     const result = await service.rank(null, [candidate]);
@@ -146,6 +150,7 @@ describe("RankingServiceTest", () => {
       featureExtractor,
       defaultRuntime(),
       { getOverride } as unknown as ExperimentAssignmentService,
+      mlConfig(),
     );
 
     const result = await service.rank(7, [
@@ -164,6 +169,55 @@ describe("RankingServiceTest", () => {
     expect(getOverride.mock.calls.every((call) => call[0] === "feed")).toBe(true);
     expect(Number.isFinite(result[0]?.finalScore)).toBe(true);
   });
+
+  // 测试点：模型请求必须使用配置里的绝对地址。Node 的 fetch 不接受相对路径，
+  // 一旦退化成 "/v1/predict/coarse" 就会每次抛错并静默落入兜底，模型服务永远不会被调用。
+  // 预置：fetch 按路径返回合法的 coarse/fine 批量响应；
+  // 步骤：rank(7, [noteId=42])；
+  // 预期：两次请求的 URL 都以 appConfig.ml.servingUrl 开头，且精排确实被调用。
+  it("callsServingWithAbsoluteUrls", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      const body = url.endsWith("/v1/predict/coarse")
+        ? { scores: [0.9] }
+        : {
+            ctr: [0.5],
+            like: [0.5],
+            collect: [0.5],
+            dwell: [0.5],
+            comment: [0.5],
+            share: [0.5],
+          };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const featureExtractor = {
+      extractCoarseFeatures: vi.fn(async () => [new Float32Array(50)]),
+      extractFineFeatures: vi.fn(async () => [new Float32Array(500)]),
+      readNoteStats: vi.fn(async () => ({})),
+    } as unknown as FeatureExtractor;
+    const service = new RankingService(
+      featureExtractor,
+      defaultRuntime(),
+      noExperiment(),
+      mlConfig(),
+    );
+
+    const result = await service.rank(7, [
+      { noteId: 42, score: 0.8, sourceChannel: "hot" },
+    ]);
+
+    const urls = fetchMock.mock.calls.map((call) => String(call[0]));
+    expect(urls).toEqual([
+      "http://ml-serving:8000/v1/predict/coarse",
+      "http://ml-serving:8000/v1/predict/fine",
+    ]);
+    expect(result).toHaveLength(1);
+  });
 });
 
 /** getDouble 恒返调用方默认值，模拟"运行时未配置任何融合权重"的环境。 */
@@ -181,4 +235,11 @@ function noExperiment(): ExperimentAssignmentService {
   return {
     getOverride: vi.fn(async () => null),
   } as unknown as ExperimentAssignmentService;
+}
+
+/** 固定 serving 基地址，便于断言请求 URL 是绝对地址而不是相对路径。 */
+function mlConfig(): AppConfig {
+  return {
+    ml: { servingUrl: "http://ml-serving:8000" },
+  } as unknown as AppConfig;
 }

@@ -1,10 +1,10 @@
 # Feed 推荐流程
 
-> 本文描述 2026-07-26 的当前 Java 主链路，不把目标设计写成已上线能力。
+> 本文描述 2026-12-05 的当前 TS 主链路，不把目标设计写成已上线能力。
 
 ## 一句话口径
 
-Feed 已形成“Session 快照 → 八路召回 → 粗排/精排 → 重排 → DB 二次过滤 → 游标分页”的可运行闭环。模型不可用时使用确定性统计降级，不生成随机分数。MovieLens XGBoost coarse 与 DCN-V2 fine 都有真实 `candidate` 并完成独立 serving；fine 仍是 hash 特征/标签不完整的工程基线。主应用已用当前源码重建并通过 8/8 黑盒，但这不等于生产发布。
+Feed 有“Session 快照 → 八路召回 → 粗排/精排 → 重排 → DB 二次过滤 → 游标分页”的可运行闭环。模型不可用时使用确定性统计降级，不生成随机分数。向量召回读取离线训练并导出的双塔空间，不再使用在线哈希占位向量；这条链路已由 CI `recall-two-tower` 在真实 pgvector 上验收，但仍不等于生产发布。
 
 ## 请求与快照时序
 
@@ -36,8 +36,8 @@ POST /api/v1/feed/refresh?sessionId=...
 | channel | 当前数据源 | 路内逻辑 | 边界 |
 |---------|------------|----------|------|
 | `hot` | Redis `rec:hot:last_24h` | 按热度倒序 | 依赖行为消费者更新池；最终可见性由重排/Feed DB 检查兜底 |
-| `vector` | pgvector → Redis → 热门/近期 DB | 同模型版本的 user/note 128D cosine；无结果逐级降级 | 自动生成的 note embedding 是稳定 hash 占位；真实 user embedding 需训练管道写入 |
-| `semantic` | pgvector `sem-ngram-v1` 向量 | 用户向量 ANN；无用户向量时用最近一条正反馈笔记作种子做 item-to-item 近邻 | 向量由离线 `build_semantic_index.py` 产出；未跑作业时该路贡献 0 条 |
+| `vector` | pgvector `two-tower-v1` 空间 → 热门 → 近期 DB | 同空间 user/note 128D cosine；无用户向量时用最近正反馈笔记做种子近邻；再退回 `rec:hot:last_24h` 与 72 小时时效分 | 向量只由离线 `export_recall_index.py` 整批写入；新笔记在下一批导出前不进入该路 |
+| `semantic` | pgvector `sem-ngram-v1` 空间 | 用户向量 ANN；无用户向量时用最近一条正反馈笔记作种子做 item-to-item 近邻 | 向量由离线 `build_semantic_index.py` 产出；与 `vector` 共用 `AnnRepository`，按 `model_name` 隔离 |
 | `follow` | PostgreSQL `follow` + `note` | 关注作者近 7 天公开已审核笔记，指数时间衰减 | SQL 直查基线，尚无大规模 fan-out 缓存 |
 | `new_note` | Redis `rec:cold:tier1/2/3` | 三层 ZSet 均以创建时间戳排序，召回时读取统计哈希按时效/CTR 加权 | 是规则冷启动，不是完整流量预算系统 |
 | `tag` | Redis 用户标签兴趣 + `note_tag` | Top 标签匹配近 7 天公开已审核笔记 | 用户兴趣依赖互动事件持续更新 |
@@ -73,7 +73,7 @@ POST /api/v1/feed/refresh?sessionId=...
 - 持久化图片数、标签与用户兴趣匹配；
 - UTC 小时、周末、最近类目、新鲜度，以及 16 维统一 MD5 交叉 hash。
 
-Java 调用 FastAPI `/v1/predict/coarse`。成功时按 XGBoost 分数保留 Top 500；连接、响应或制品不可用时，使用召回分、统计热度和稳定用户-笔记桶计算确定性分数。
+后端调用 FastAPI `/v1/predict/coarse`，基地址取自 `APP_CONFIG.ml.servingUrl`（`ML_SERVING_URL`，默认 `http://localhost:8000`）。成功时按 XGBoost 分数保留 Top 500；连接、响应或制品不可用时，使用召回分、统计热度和稳定用户-笔记桶计算确定性分数。此前实现把相对路径直接交给 Node `fetch`（浏览器语义才解析相对路径），导致模型服务永远不会被调用、每次都静默走兜底；现已改为绝对地址拼接，并由 `ranking.service.spec.ts` 的 `callsServingWithAbsoluteUrls` 锁定。
 
 ### 精排与融合
 
@@ -81,7 +81,7 @@ Top 500 进入固定 500 维特征。前 50 维复用 coarse；`fine-v2` 的后 
 
 Java 与 Python 共享 `coarse-v1` 和 `fine-v2`：3 组 golden（活跃用户、冷启动、大 ID 高量）的 50D coarse 与 450D fine extension 跨端 float32 逐位相等，且 fine 保持前 50D 不变。这个结果不覆盖 Redis/PG 实时读取与离线聚合的同快照/PIT 对齐，因此两个真实 bundle 仍只是待继续验收的 `candidate`；旧 `fine-hash-v1` 契约与其 ONNX 制品已作废，需按 `fine-v2` 重训。
 
-Java 调用 `/v1/predict/fine` 获取六目标分数。非 synthetic MovieLens DCN-V2 ONNX 已在 `recsys-model-serving-final` 返回六目标，当前源码 opt-in Java live test 也验证了 500D 成功/499D 400；但 Collect/Comment/Share 训练集零正样本，不能把对应输出当作有质量证据的预测。未挂载或调用失败时仍走可复现的统计降级。六目标按动态权重做几何融合：
+后端调用 `/v1/predict/fine`（同样走 `ml.servingUrl` 绝对地址）获取六目标分数。非 synthetic MovieLens DCN-V2 ONNX 已在 `recsys-model-serving-final` 返回六目标，`fine-v2` 的 500D 成功/499D 400 契约由 `mlops-contract` 与 `ml/scripts/verify_serving.py` 覆盖；但 Collect/Comment/Share 训练集零正样本，不能把对应输出当作有质量证据的预测。未挂载或调用失败时仍走可复现的统计降级。六目标按动态权重做几何融合：
 
 ```text
 score = ctr^0.20
@@ -122,7 +122,7 @@ score = ctr^0.20
 
 ## 状态与事件
 
-笔记发布时是 `PENDING`，不会进入共享推荐池。审核变为 `APPROVED` 后，`note_status_changed` 消费者会写入冷启动/热门池并生成 128D 确定性占位 note embedding；拒绝或删除时从共享池和 embedding 表清理。即使事件延迟，重排和 Feed 返回前的 DB 过滤仍会阻止内容泄露。
+笔记发布时是 `PENDING`，不会进入共享推荐池。审核变为 `APPROVED` 后，`note_status_changed` 消费者把内容写入冷启动/热门池；拒绝或删除时从共享池清理，并删除该笔记在所有模型空间下的 `note_embedding` 行。事件流不生成向量：笔记/用户向量由离线训练 + `export_recall_index.py` 整批导出，在线链路只读。即使事件延迟，重排和 Feed 返回前的 DB 过滤仍会阻止内容泄露。
 
 点赞、评论、收藏、分享、停留等消费者会更新 Redis 统计，部分事件也落 `behavior_event`。当前 Feed 返回只写 seen Set，仓库中没有从 Feed 主路径发布 `exposure_event` 的 producer，因此“曝光 → Kafka → 训练样本”的反馈闭环仍不完整，不能把 Consumer 的存在写成完整实时数据管道。
 
@@ -137,8 +137,8 @@ score = ctr^0.20
 
 ## 尚未完成
 
-- 真实训练的用户/物料 embedding 持续写入与版本切换；
-- 可复现的离线 ItemCF/向量评估及线上指标；
+- 真实训练向量的**周期性重训与灰度切换**：当前由 CI/人工跑批导出，在线可用 `recall.vectorSpaceId` 在 `two_tower`/`semantic` 之间切换，但没有定时作业与按空间的双跑对比；
+- 可复现的离线召回评估报告（Recall@K/NDCG@K）与线上指标联动；
 - 用平台曝光与完整六目标正负样本重训/评估 DCN-V2，补 candidate/champion 发布和回滚；
 - Feed 曝光事件生产、PIT 样本生成，以及超出 `coarse-v1` / `fine-v2` 纯公式层的线上快照/离线聚合一致性检查；
 - 跨 Session 长期去重、容量/延迟/故障注入压测；

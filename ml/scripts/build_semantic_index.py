@@ -43,6 +43,12 @@ from sklearn.decomposition import TruncatedSVD  # noqa: E402
 from sklearn.feature_extraction.text import TfidfVectorizer  # noqa: E402
 
 from scripts.baseline_data import EMBEDDING_DIM, POSITIVE_EVENT_TYPES  # noqa: E402
+from scripts.embedding_store import (  # noqa: E402
+    coverage,
+    enforce_coverage,
+    persist_index,
+    vector_literal,
+)
 
 SEMANTIC_MODEL_NAME = "sem-ngram-v1"
 SEMANTIC_MODEL_VERSION = "1"
@@ -189,14 +195,6 @@ def _l2_normalize(vectors: np.ndarray) -> np.ndarray:
     return (vectors / safe).astype(np.float32, copy=False)
 
 
-def coverage(vectors: np.ndarray) -> float:
-    """非零向量占比：衡量有多少物料真正得到了语义表示。"""
-    if vectors.size == 0:
-        return 0.0
-    nonzero = np.any(vectors != 0.0, axis=1)
-    return float(nonzero.sum()) / float(vectors.shape[0])
-
-
 def build_note_index(
     frame: pd.DataFrame,
     *,
@@ -331,111 +329,6 @@ def build_user_embeddings(
         "matched_events": int(len(seen)),
     }
     return user_ids, vectors, stats
-
-
-def vector_literal(vector: Sequence[float]) -> str:
-    """把向量转成 pgvector 文本字面量，固定 6 位小数保证可复现。"""
-    return "[" + ",".join(f"{float(value):.6f}" for value in vector) + "]"
-
-
-def enforce_coverage(actual: float, minimum: float) -> None:
-    """覆盖率门禁：低于阈值说明文本缺失严重，写入索引只会污染召回。
-
-    Raises:
-        ValueError: ``actual < minimum``。
-    """
-    if actual < minimum:
-        raise ValueError(
-            f"语义覆盖率 {actual:.4f} 低于门禁 {minimum:.4f}，请检查文本字段是否为空"
-        )
-
-
-def persist_index(
-    *,
-    dsn: str,
-    note_keys: Sequence[str],
-    note_vectors: np.ndarray,
-    user_keys: Sequence[str] = (),
-    user_vectors: np.ndarray | None = None,
-    model_name: str = SEMANTIC_MODEL_NAME,
-    model_version: str = SEMANTIC_MODEL_VERSION,
-) -> dict[str, int]:
-    """幂等写入 pgvector 的 ``note_embedding`` / ``user_embedding``。
-
-    Args:
-        dsn: PostgreSQL 连接串。
-        note_keys: 笔记主键（字符串形式，写入时转 int）。
-        note_vectors: 与 ``note_keys`` 同序的向量矩阵。
-        user_keys: 用户主键。
-        user_vectors: 与 ``user_keys`` 同序的向量矩阵。
-        model_name: embedding 表里的模型名（主键之一）。
-        model_version: 模型版本。
-
-    Returns:
-        dict: ``{"notes": n, "users": m}`` 实际提交行数。
-
-    Raises:
-        ValueError: 主键与向量行数不一致。
-        ImportError: 运行环境缺少 psycopg2。
-
-    Note:
-        依赖 ``ON CONFLICT (note_id, model_name)`` 做 upsert，重复执行不会产生重复行；
-        函数内部单事务提交，失败整体回滚，不会留下半套索引。
-    """
-    if len(note_keys) != note_vectors.shape[0]:
-        raise ValueError("笔记主键与向量行数不一致")
-    if user_vectors is not None and len(user_keys) != user_vectors.shape[0]:
-        raise ValueError("用户主键与向量行数不一致")
-    try:
-        import psycopg2  # 延迟导入：无数据库依赖的环境也能跑纯计算与测试
-        from psycopg2.extras import execute_values
-    except ImportError as error:  # pragma: no cover - 依赖缺失时给出明确指引
-        raise ImportError("写入 pgvector 需要 psycopg2-binary") from error
-
-    connection = psycopg2.connect(dsn)
-    try:
-        with connection, connection.cursor() as cursor:
-            if note_keys:
-                note_rows = [
-                    (int(key), model_name, model_version, vector_literal(vector), int(vector.size))
-                    for key, vector in zip(note_keys, note_vectors)
-                ]
-                execute_values(
-                    cursor,
-                    """
-                    INSERT INTO note_embedding (note_id, model_name, model_version, embedding, dim)
-                    VALUES %s
-                    ON CONFLICT (note_id, model_name) DO UPDATE
-                        SET model_version = EXCLUDED.model_version,
-                            embedding = EXCLUDED.embedding,
-                            dim = EXCLUDED.dim,
-                            created_at = NOW()
-                    """,
-                    note_rows,
-                    page_size=500,
-                )
-            if user_keys and user_vectors is not None and user_vectors.shape[0] > 0:
-                user_rows = [
-                    (int(key), model_name, model_version, vector_literal(vector), int(vector.size))
-                    for key, vector in zip(user_keys, user_vectors)
-                ]
-                execute_values(
-                    cursor,
-                    """
-                    INSERT INTO user_embedding (user_id, model_name, model_version, embedding, dim)
-                    VALUES %s
-                    ON CONFLICT (user_id, model_name) DO UPDATE
-                        SET model_version = EXCLUDED.model_version,
-                            embedding = EXCLUDED.embedding,
-                            dim = EXCLUDED.dim,
-                            created_at = NOW()
-                    """,
-                    user_rows,
-                    page_size=500,
-                )
-    finally:
-        connection.close()
-    return {"notes": len(note_keys), "users": len(user_keys)}
 
 
 def load_frame(path: Path) -> pd.DataFrame:

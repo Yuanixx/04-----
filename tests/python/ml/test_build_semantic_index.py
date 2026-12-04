@@ -12,11 +12,9 @@ from scripts.build_semantic_index import (
     build_note_index,
     build_user_embeddings,
     compose_texts,
-    coverage,
-    enforce_coverage,
     fit_semantic_embeddings,
-    vector_literal,
 )
+from scripts.embedding_store import coverage, enforce_coverage, vector_literal
 
 
 def _notes(rows: int = 40) -> pd.DataFrame:

@@ -76,6 +76,18 @@ export class RecommendationConfigService {
       : String(configValue).toLowerCase() === "true";
   }
 
+  /** 读取字符串参数；字段缺失、空白或依赖故障时返回给定默认值，避免空串被当成合法枚举值。 */
+  async getString(
+    section: string,
+    key: string,
+    defaultValue: string,
+  ): Promise<string> {
+    const configValue = (await this.section(section))[key];
+    if (configValue == null) return defaultValue;
+    const text = String(configValue).trim();
+    return text === "" ? defaultValue : text;
+  }
+
   /** 读取 ID 列表并逐项转 long；坏元素被跳过，字段不是列表或依赖故障时返回空数组。 */
   async getLongList(section: string, key: string): Promise<number[]> {
     const configValue = (await this.section(section))[key];

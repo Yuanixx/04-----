@@ -4,24 +4,23 @@
  * @description 按 topic 分发到 consumer 的具体 on* 方法；解析失败或未知 topic 统一走 DLQ 路径。作为 bridge 与 consumer 之间的薄适配层，保持两者各自可测。
  */
 import type { SqlExecutor } from "../db/sql-executor";
-import type { NoteTagRepository } from "../note/repository/note-tag.repository";
-import type { VectorIndexService } from "../recommend/embedding/vector-index.service";
 import { BehaviorEventPayload } from "./behavior-event-payload";
 import { BehaviorStateProjector } from "./behavior-state-projector";
 
 /**
  * 行为事件投影编排器（对应 Java BehaviorEventProcessor）。
  *
- * ①职责：把监听入口已解析校验的行为事件编排为三类投影——Redis 用户状态
- * （笔记统计/热度分/兴趣标签/最近行为/冷启动分层）、PostgreSQL 行为事实表、向量索引。
+ * ①职责：把监听入口已解析校验的行为事件编排为两类投影——Redis 用户状态
+ * （笔记统计/热度分/兴趣标签/最近行为/冷启动分层）、PostgreSQL 行为事实表。
  * ②分层位置：behavior 模块领域服务层；上承 Kafka 监听入口 BehaviorEventConsumer，
  * 下接 BehaviorStateProjector 与 SqlExecutor，自身不感知 Kafka 协议细节。
  * ③上下游协作：上游为消费组 recsys-behavior 订阅的 9 个行为 topic
  * （like/follow/exposure/note_created/comment/collect/share/dwell/note_status_changed）；
  * 失败消息由监听入口写入 behavior_dlq，本类只负责抛错，不直接触达 DLQ。
- * ④关键设计决策/不变量：跨 Redis/PG/向量索引无分布式事务且无事件 ID 去重，
+ * ④关键设计决策/不变量：跨 Redis/PG 无分布式事务且无事件 ID 去重，
  * 任一投影失败立即向上传播（不内部重试非幂等 increment），由监听入口先落 DLQ
- * 再确认 offset；remove 类事件仅回退计数，不写事实表（与 Java 基线一致）。
+ * 再确认 offset；remove 类事件仅回退计数，不写事实表（与 Java 基线一致）；
+ * 向量写入不在此处发生——笔记/用户向量由离线脚本整批导出，事件流只维护候选池资格。
  * ⑤约束：入参必须是 parse() 产出的已校验 payload；本类不得吞异常、不得自行 ack。
  */
 export class BehaviorEventProcessor {
@@ -34,8 +33,6 @@ export class BehaviorEventProcessor {
   constructor(
     private readonly stateProjector: BehaviorStateProjector,
     private readonly executor: SqlExecutor,
-    private readonly vectorIndexService: VectorIndexService,
-    private readonly noteTagRepository: NoteTagRepository,
   ) {}
 
   /**
@@ -200,8 +197,8 @@ export class BehaviorEventProcessor {
 
   /**
    * 投影笔记状态变更事件（topic note_status_changed）。
-   * 契约：APPROVED 上架候选池并写向量索引；PENDING/REJECTED/DELETED
-   * 下架候选池并删向量，保证 Feed 只出现合规笔记。
+   * 契约：APPROVED 上架候选池；PENDING/REJECTED/DELETED 下架候选池并删除全部空间的向量行，
+   * 保证 Feed 只出现合规笔记，也保证下架内容不会通过向量近邻被重新召回。
    */
   async projectNoteStatus(event: BehaviorEventPayload): Promise<void> {
     // 字段校验：noteId 为正整数，status 为合法大写枚举，非法值抛错进 DLQ。
@@ -215,22 +212,15 @@ export class BehaviorEventProcessor {
   }
 
   /**
-   * 审核通过后的上架后处理：以持久层标签生成确定性向量写入索引，再登记候选池。
-   * 任一步失败统一包装为带 noteId 的错误向上传播，交由 DLQ 门控补偿。
+   * 审核通过后的上架后处理：登记候选池。
+   * 向量不在此处生成——离线导出脚本是 `note_embedding` 的唯一写入方，
+   * 在线哈希向量与训练空间不可比，写入只会污染召回。
    */
   private async approveNote(
     noteId: number,
     categoryId: unknown,
   ): Promise<void> {
     try {
-      // 标签取自持久层事实源，与 noteId 共同生成确定性 embedding（可重放、跨语言一致）。
-      const tags = await this.noteTagRepository.findTagsByNoteId(noteId);
-      const embedding = this.vectorIndexService.generateDeterministicEmbedding(
-        noteId,
-        new Set(tags),
-      );
-      await this.vectorIndexService.writeNoteEmbedding(noteId, embedding);
-      // 向量就绪后再上架候选池，避免召回命中却取不到向量的空窗。
       await this.stateProjector.addApprovedNote(noteId, categoryId);
     } catch (e) {
       // 包装原始异常并携带 noteId 便于 DLQ 排查；不吞错，交回监听入口门控。
@@ -241,7 +231,7 @@ export class BehaviorEventProcessor {
   }
 
   /**
-   * 下架处理：清除 Redis 全部候选池成员资格，再删除 PG 向量行。
+   * 下架处理：清除 Redis 全部候选池成员资格，再删除 PG 向量行（覆盖所有模型空间）。
    * 两步间无事务；先清 Redis 保证 Feed 资格立即失效，向量删除失败走 DLQ 补偿。
    */
   private async makeNoteIneligible(noteId: number): Promise<void> {

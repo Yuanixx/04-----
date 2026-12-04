@@ -1,14 +1,13 @@
 /**
  * @file behavior-event-consumer.ts
  * @brief 行为事件消费者：note_created/status_changed/exposure/dwell 四类事件的业务入口。
- * @description 故障语义核心不变量：只有业务成功或 DLQ 已持久化时才 acknowledge 原 offset；DLQ 发送失败则异常上抛且不 ack（Kafka 重投）。未知状态在任何 Redis 候选池变更前进入 DLQ，防止拼写错误扩大内容曝光。投影逻辑委托 BehaviorStateProjector，向量写入委托 VectorIndexService。
+ * @description 故障语义核心不变量：只有业务成功或 DLQ 已持久化时才 acknowledge 原 offset；DLQ 发送失败则异常上抛且不 ack（Kafka 重投）。未知状态在任何 Redis 候选池变更前进入 DLQ，防止拼写错误扩大内容曝光。投影逻辑委托 BehaviorStateProjector；向量由离线脚本导出，消费链路不写向量。
  */
 import { Inject, Injectable } from "@nestjs/common";
 import { toErrorMessage } from "../common/utils/errors";
 import type { SqlExecutor } from "../db/sql-executor";
 import { SQL_EXECUTOR } from "../db/sql-executor";
 import { NoteTagRepository } from "../note/repository/note-tag.repository";
-import { VectorIndexService } from "../recommend/embedding/vector-index.service";
 import type { RedisClient } from "../redis/redis.provider";
 import { REDIS } from "../redis/redis.provider";
 import { BEHAVIOR_DLQ_SENDER, BehaviorDlqSender } from "./behavior-dlq-sender";
@@ -48,17 +47,11 @@ export class BehaviorEventConsumer {
     @Inject(REDIS) redis: RedisClient,
     @Inject(SQL_EXECUTOR) executor: SqlExecutor,
     @Inject(BEHAVIOR_DLQ_SENDER) private readonly dlqSender: BehaviorDlqSender,
-    vectorIndexService: VectorIndexService,
     noteTagRepository: NoteTagRepository,
   ) {
     // 与 Java 构造一致：组装仅供该监听器使用的业务投影协作者。
     const stateProjector = new BehaviorStateProjector(redis, noteTagRepository);
-    this.eventProcessor = new BehaviorEventProcessor(
-      stateProjector,
-      executor,
-      vectorIndexService,
-      noteTagRepository,
-    );
+    this.eventProcessor = new BehaviorEventProcessor(stateProjector, executor);
   }
 
   async onLikeEvent(
