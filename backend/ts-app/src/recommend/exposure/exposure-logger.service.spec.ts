@@ -37,13 +37,18 @@ describe("ExposureLoggerService", () => {
     };
   }
 
-  // 测试点：一页两条曝光必须写成两条 VALUES 绑定，并带上实验与桶位。
-  // 预置：实验解析返回 exp_feed/treat；步骤：logPage(7, "session", [11, 12])；
-  // 预期：单条 INSERT 含 2 组占位符、参数按 (user, session, note, position, exp, bucket) 排列。
+  // 测试点：一页两条曝光必须写成两条 VALUES 绑定，并带上实验、桶位与策略号。
+  // 预置：实验解析返回 exp_feed/treat；步骤：logPage(7, "session", [11, 12], 策略号)；
+  // 预期：单条 INSERT 含 2 组占位符、参数按 (user, session, note, position, exp, bucket, policy) 排列。
   it("writesOneRowPerExposureWithExperimentAndBucket", async () => {
     const { service, update } = createLogger();
 
-    const written = await service.logPage(7, "session", [11, 12]);
+    const written = await service.logPage(
+      7,
+      "session",
+      [11, 12],
+      "two-tower-v1@1|coarse-v1+fine-v2",
+    );
 
     expect(written).toBe(2);
     expect(update).toHaveBeenCalledTimes(1);
@@ -56,75 +61,92 @@ describe("ExposureLoggerService", () => {
       0,
       "exp_feed",
       "treat",
+      "two-tower-v1@1|coarse-v1+fine-v2",
       7,
       "session",
       12,
       1,
       "exp_feed",
       "treat",
+      "two-tower-v1@1|coarse-v1+fine-v2",
     ]);
   });
 
   // 测试点：页面级曝光必须显式标记 source='PAGE'，与客户端可视曝光区分开。
-  // 预置：同上；步骤：logPage(7, "session", [11])；
+  // 预置：同上；步骤：logPage(7, "session", [11], 策略号)；
   // 预期：SQL 含 source 列与字面量 'PAGE'，且 'CLIENT' 不出现在页面路径。
   it("marksPageRowsAsCandidateExposures", async () => {
     const { service, update } = createLogger();
 
-    await service.logPage(7, "session", [11]);
+    await service.logPage(7, "session", [11], "two-tower-v1@1|coarse-v1+fine-v2");
 
     const sql = String(update.mock.calls[0]?.[0]);
     expect(sql).toContain("source");
     expect(sql).toContain("'PAGE'");
+    expect(sql).toContain("policy_version");
     expect(sql).not.toContain("'CLIENT'");
   });
 
   // 测试点：匿名用户没有稳定分桶身份，不得写入曝光行。
-  // 预置：userId=null；步骤：logPage(null, "session", [11])；
+  // 预置：userId=null；步骤：logPage(null, "session", [11], 策略号)；
   // 预期：返回 0 且未执行任何 SQL。
   it("skipsAnonymousExposures", async () => {
     const { service, update } = createLogger();
 
-    await expect(service.logPage(null, "session", [11])).resolves.toBe(0);
+    await expect(
+      service.logPage(null, "session", [11], "policy"),
+    ).resolves.toBe(0);
     expect(update).not.toHaveBeenCalled();
   });
 
   // 测试点：写入失败必须被吞掉并返回 0，不能把异常抛给 Feed 主链路。
-  // 预置：executor.update 抛错；步骤：logPage(7, "session", [11])；
+  // 预置：executor.update 抛错；步骤：logPage(7, "session", [11], 策略号)；
   // 预期：resolve 为 0，且不抛出。
   it("swallowsDatabaseErrorsSoFeedStaysAvailable", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { service } = createLogger({ updateError: new Error("pg down") });
 
-    await expect(service.logPage(7, "session", [11])).resolves.toBe(0);
+    await expect(
+      service.logPage(7, "session", [11], "policy"),
+    ).resolves.toBe(0);
     expect(String(warnSpy.mock.calls[0]?.[0])).toContain("[exposure]");
     warnSpy.mockRestore();
   });
 
-  // 测试点：客户端可视曝光必须写 source='CLIENT' 且带 event_id 幂等键。
-  // 预置：笔记 11/12 均可见，事件各一条；步骤：logClientEvents(7, 两条)；
+  // 测试点：客户端可视曝光必须写 source='CLIENT' 且带 event_id 幂等键与策略号。
+  // 预置：笔记 11/12 均可见，事件各一条，会话策略号为 two-tower-v1@1|coarse-v1+fine-v2；
   // 预期：单条 INSERT 含 ON CONFLICT (user_id, event_id) DO NOTHING、'CLIENT' 字面量，
-  //       每行 9 个绑定参数（user/session/note/position/exp/bucket/eventId/dwell/ratio）。
+  //       每行 10 个绑定参数（user/session/note/position/exp/bucket/policy/eventId/dwell/ratio）。
   it("writesClientRowsWithIdempotencyKey", async () => {
     const { service, update } = createLogger({ updateRows: 2 });
 
-    const result = await service.logClientEvents(7, [
-      { eventId: "sess-a:11", noteId: 11, sessionId: "sess-a", position: 0 },
-      {
-        eventId: "sess-a:12",
-        noteId: 12,
-        sessionId: "sess-a",
-        position: 1,
-        dwellMs: 1200,
-        visibleRatio: 0.75,
-      },
-    ]);
+    const result = await service.logClientEvents(
+      7,
+      [
+        {
+          eventId: "sess-a:11",
+          noteId: 11,
+          sessionId: "sess-a",
+          position: 0,
+        },
+        {
+          eventId: "sess-a:12",
+          noteId: 12,
+          sessionId: "sess-a",
+          position: 1,
+          dwellMs: 1200,
+          visibleRatio: 0.75,
+        },
+      ],
+      new Map([["sess-a", "two-tower-v1@1|coarse-v1+fine-v2"]]),
+    );
 
     expect(result).toEqual({ accepted: 2, duplicate: 0, rejected: 0 });
     const call = update.mock.calls[0];
     const sql = String(call?.[0]);
     expect(sql).toContain("INSERT INTO feed_exposure");
     expect(sql).toContain("'CLIENT'");
+    expect(sql).toContain("policy_version");
     expect(sql).toContain("ON CONFLICT (user_id, event_id) DO NOTHING");
     expect(call?.[1]).toEqual([
       7,
@@ -133,6 +155,7 @@ describe("ExposureLoggerService", () => {
       0,
       "exp_feed",
       "treat",
+      "two-tower-v1@1|coarse-v1+fine-v2",
       "sess-a:11",
       0,
       null,
@@ -142,10 +165,31 @@ describe("ExposureLoggerService", () => {
       1,
       "exp_feed",
       "treat",
+      "two-tower-v1@1|coarse-v1+fine-v2",
       "sess-a:12",
       1200,
       0.75,
     ]);
+  });
+
+  // 测试点：同一批里不同会话各自使用自己会话的策略号，缺少映射的会话落空串。
+  // 预置：sess-a 有策略号、sess-b 无；步骤：logClientEvents 两条；
+  // 预期：参数中 sess-a 行带策略号，sess-b 行为空串（历史/过期会话的兼容值）。
+  it("appliesPolicyVersionPerSessionAndDefaultsToEmpty", async () => {
+    const { service, update } = createLogger({ updateRows: 2 });
+
+    await service.logClientEvents(
+      7,
+      [
+        { eventId: "sess-a:11", noteId: 11, sessionId: "sess-a", position: 0 },
+        { eventId: "sess-b:12", noteId: 12, sessionId: "sess-b", position: 0 },
+      ],
+      new Map([["sess-a", "sem-ngram-v1@1|coarse-v1+fine-v2"]]),
+    );
+
+    const params = (update.mock.calls[0]?.[1] ?? []) as unknown[];
+    expect(params[6]).toBe("sem-ngram-v1@1|coarse-v1+fine-v2");
+    expect(params[16]).toBe("");
   });
 
   // 测试点：不可见笔记（下架/待审/私密）的曝光不得落库，否则会变成错误负样本。
@@ -179,7 +223,7 @@ describe("ExposureLoggerService", () => {
 
     expect(result).toEqual({ accepted: 1, duplicate: 1, rejected: 0 });
     expect(update).toHaveBeenCalledTimes(1);
-    expect(update.mock.calls[0]?.[1]).toHaveLength(9);
+    expect(update.mock.calls[0]?.[1]).toHaveLength(10);
   });
 
   // 测试点：库里已有同一 (user, eventId) 时 ON CONFLICT 不新增行，差额计入 duplicate。

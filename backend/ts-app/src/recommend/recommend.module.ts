@@ -24,6 +24,7 @@ import { ExperimentAssignmentService } from "./experiment/experiment-assignment.
 import { ExposureLoggerService } from "./exposure/exposure-logger.service";
 import { AnnRepository } from "./retrieval/ann-repository";
 import { RetrievalSpacesService } from "./retrieval/retrieval-spaces.service";
+import { RecommendationPolicyService } from "./policy/recommendation-policy.service";
 import { NoteRepository } from "./repository/note.repository";
 import { NoteTagRepository } from "./repository/note-tag.repository";
 import { NoteImageRepository } from "./repository/note-image.repository";
@@ -51,6 +52,8 @@ import { NoteImageRepository } from "./repository/note-image.repository";
     // 向量检索层：空间目录 + pgvector 近邻查询（在线只读，写入方是离线导出脚本）。
     AnnRepository,
     RetrievalSpacesService,
+    // 策略号：召回空间 + 排序契约，写入会话快照与曝光事实。
+    RecommendationPolicyService,
     // 仓储层：笔记/标签/图片三类数据访问。
     NoteRepository,
     NoteTagRepository,
@@ -89,7 +92,7 @@ import { NoteImageRepository } from "./repository/note-image.repository";
       ],
     },
   ],
-  // 仅暴露六个门面（编排/排序/重排/配置/已看过滤/曝光），通道与近邻细节不外泄。
+  // 仅暴露七个门面（编排/排序/重排/配置/已看过滤/曝光/策略号），通道与近邻细节不外泄。
   exports: [
     RecallOrchestrator,
     RankingService,
@@ -97,6 +100,7 @@ import { NoteImageRepository } from "./repository/note-image.repository";
     RecommendationConfigService,
     SeenFilterService,
     ExposureLoggerService,
+    RecommendationPolicyService,
   ],
 })
 export class RecommendModule {}

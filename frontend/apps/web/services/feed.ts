@@ -28,6 +28,8 @@ export interface FeedResponse {
   hasMore: boolean;
   channelCounts: Record<string, number>;
   timing: Record<string, number>;
+  /** 服务端生成本页快照的策略号（召回空间|排序契约）；只读，客户端不参与计算。 */
+  policyVersion?: string | null;
 }
 
 export interface FeedSession {

@@ -41,6 +41,7 @@ def exposure(
         "position": position,
         "experiment": "",
         "bucket": "control",
+        "policy_version": "two-tower-v1@1|coarse-v1+fine-v2",
         "exposed_ms": exposed_ms,
     }
 
@@ -158,6 +159,11 @@ def test_every_exposure_becomes_a_view_event() -> None:
     assert [event["timestamp_ms"] for event in events] == [1_000, 2_000, 3_000]
     assert events[0]["meta"]["source"] == "exposure"
     assert events[0]["meta"]["position"] == 0
+    # 策略号必须进入 view 事件：离线按策略分组做 A/B/反事实评估的唯一依据。
+    assert (
+        events[0]["meta"]["policy_version"]
+        == "two-tower-v1@1|coarse-v1+fine-v2"
+    )
     assert events[2]["meta"]["source"] == "interaction"
     assert events[2]["meta"]["attribution"]["event_id"] == "s-1:11"
 

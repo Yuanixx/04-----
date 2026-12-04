@@ -63,7 +63,7 @@ DEFAULT_LIMIT = 5_000_000
 
 EXPOSURE_QUERY = """
     SELECT id, user_id, note_id, event_id, session_id, position, experiment, bucket,
-           (EXTRACT(EPOCH FROM exposed_at) * 1000)::bigint AS exposed_ms
+           policy_version, (EXTRACT(EPOCH FROM exposed_at) * 1000)::bigint AS exposed_ms
     FROM feed_exposure
     WHERE source = 'CLIENT'
       AND exposed_at >= COALESCE(%s::timestamptz, '-infinity'::timestamptz)
@@ -228,6 +228,8 @@ def build_training_events(
                         "position": int(exposure["position"]),
                         "experiment": exposure["experiment"],
                         "bucket": exposure["bucket"],
+                        # 策略号用于按「召回空间|排序策略」分组做 A/B 与反事实评估。
+                        "policy_version": exposure.get("policy_version", ""),
                     },
                 },
             )
@@ -316,7 +318,8 @@ def load_client_exposures(
             "position": int(row[5]),
             "experiment": str(row[6] or ""),
             "bucket": str(row[7] or "control"),
-            "exposed_ms": int(row[8]),
+            "policy_version": str(row[8] or ""),
+            "exposed_ms": int(row[9]),
         }
         for row in cur.fetchall()
     ]

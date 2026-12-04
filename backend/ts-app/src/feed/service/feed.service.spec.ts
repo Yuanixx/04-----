@@ -13,7 +13,8 @@ import type { RerankedNote } from "../../recommend/rerank/rerank.service";
 import { RerankService } from "../../recommend/rerank/rerank.service";
 import type { RedisClient } from "../../redis/redis.provider";
 import { SeenFilterService } from "../../recommend/seen/seen-filter.service";
-import { ExposureLoggerService } from "../../recommend/exposure/exposure-logger.service";
+import type { ExposureLoggerService } from "../../recommend/exposure/exposure-logger.service";
+import type { RecommendationPolicyService } from "../../recommend/policy/recommendation-policy.service";
 import { CommentRepository } from "../../social/repository/comment.repository";
 import { LikeRepository } from "../../social/repository/like.repository";
 import type { User } from "../../user/domain/user";
@@ -57,6 +58,11 @@ describe("FeedServiceTest", () => {
   };
   let likeRepository: { countByNoteIdIn: ReturnType<typeof vi.fn> };
   let commentRepository: { countByNoteIdInAndStatus: ReturnType<typeof vi.fn> };
+  let exposureLogger: {
+    logPage: ReturnType<typeof vi.fn>;
+    logClientEvents: ReturnType<typeof vi.fn>;
+  };
+  let recommendationPolicy: { current: ReturnType<typeof vi.fn> };
   let service: FeedService;
 
   /**
@@ -70,7 +76,7 @@ describe("FeedServiceTest", () => {
       ["expiresAt", String(Date.now() + 60_000)],
     ]);
     cachedResults = [];
-    redis = createFeedRedisMock(sessionMap, cachedResults);
+    redis = createFeedRedisMock(sessionMap, cachedResults, SESSION_KEY);
     recallOrchestrator = { execute: vi.fn() };
     rankingService = { rank: vi.fn() };
     rerankService = { rerank: vi.fn() };
@@ -81,6 +87,19 @@ describe("FeedServiceTest", () => {
     };
     likeRepository = { countByNoteIdIn: vi.fn() };
     commentRepository = { countByNoteIdInAndStatus: vi.fn() };
+    // 曝光落库是旁路事实：单测只验证调用与参数，不触达真实 PostgreSQL。
+    // 默认实现按批大小返回 accepted，便于逐例复算 rejected 增量。
+    exposureLogger = {
+      logPage: vi.fn(async () => 0),
+      logClientEvents: vi.fn(async (_userId: number, batch: unknown[]) => ({
+        accepted: batch.length,
+        duplicate: 0,
+        rejected: 0,
+      })),
+    };
+    recommendationPolicy = {
+      current: vi.fn(async () => "two-tower-v1@1|coarse-v1+fine-v2"),
+    };
 
     noteImageRepository.findByNoteIdInAndStatusOrderBySortOrderAsc.mockResolvedValue(
       [],
@@ -107,10 +126,8 @@ describe("FeedServiceTest", () => {
       redis as unknown as RedisClient,
       itemAssembler,
       new SeenFilterService(redis as unknown as RedisClient),
-      // 曝光落库是旁路事实：单测只验证调用不发生异常，不触达真实 PostgreSQL。
-      {
-        logPage: vi.fn(async () => 0),
-      } as unknown as ExposureLoggerService,
+      exposureLogger as unknown as ExposureLoggerService,
+      recommendationPolicy as unknown as RecommendationPolicyService,
     );
   });
 
@@ -161,6 +178,111 @@ describe("FeedServiceTest", () => {
       7,
       "another-session",
     );
+  });
+
+  // 测试点：快照构建时解析一次策略号，写入会话 hash 并随每页响应与曝光行返回。
+  // 预置：策略服务返回 two-tower-v1@1|coarse-v1+fine-v2；步骤：连取两页；
+  // 预期：策略只解析一次、第二页复用会话中的值、PAGE 曝光带同一策略号。
+  it("stampsTheSnapshotPolicyVersionOnEveryPageAndExposure", async () => {
+    stubPipeline(7, [1]);
+    noteRepository.findAllById.mockResolvedValue([note(1, 101)]);
+    const policy = "two-tower-v1@1|coarse-v1+fine-v2";
+
+    const first = await service.getFeed(7, SESSION_ID, null, 20);
+    await service.getFeed(7, SESSION_ID, "1", 20);
+
+    expect(recommendationPolicy.current).toHaveBeenCalledTimes(1);
+    expect(first.policyVersion).toBe(policy);
+    expect(sessionMap.get("policyVersion")).toBe(policy);
+    expect(exposureLogger.logPage).toHaveBeenNthCalledWith(
+      1,
+      7,
+      SESSION_ID,
+      [1],
+      policy,
+    );
+    // 第二页快照为空但策略标签仍必须一致，避免同会话前后页策略口径漂移。
+    expect(exposureLogger.logPage).toHaveBeenNthCalledWith(
+      2,
+      7,
+      SESSION_ID,
+      [],
+      policy,
+    );
+  });
+
+  // 测试点：客户端上报时按会话解析策略号，属于他人的会话事件必须拒绝。
+  // 预置：session-1 属用户 7、session-2 属用户 8；步骤：用户 7 同时上报两个会话；
+  // 预期：只把 session-1 的事件交给写入器、策略映射只含 session-1、rejected=1。
+  it("resolvesSessionPolicyForClientReportsAndRejectsForeignSessions", async () => {
+    const policy = "two-tower-v1@1|coarse-v1+fine-v2";
+    sessionMap.set("policyVersion", policy);
+    await redis.hset("feed:session:session-2", {
+      userId: "8",
+      policyVersion: "sem-ngram-v1@1|coarse-v1+fine-v2",
+    });
+
+    const ownedEvent = {
+      eventId: "session-1:1",
+      noteId: 1,
+      sessionId: SESSION_ID,
+      position: 0,
+    };
+    const foreignEvent = {
+      eventId: "session-2:2",
+      noteId: 2,
+      sessionId: "session-2",
+      position: 0,
+    };
+    const result = await service.reportExposures(7, [
+      ownedEvent,
+      foreignEvent,
+    ]);
+
+    expect(exposureLogger.logClientEvents).toHaveBeenCalledWith(
+      7,
+      [ownedEvent],
+      new Map([[SESSION_ID, policy]]),
+    );
+    expect(result).toEqual({ accepted: 1, duplicate: 0, rejected: 1 });
+  });
+
+  // 测试点：会话已过期（Redis 无记录）时保留曝光事实，只是策略号无法再解析。
+  // 预置：sessionId 未登记；步骤：上报一条事件；
+  // 预期：写入器收到空策略映射、不拒绝事件，计数原样返回。
+  it("keepsClientEventsWhenSessionExpiredButDropsThePolicyTag", async () => {
+    const event = {
+      eventId: "gone:1",
+      noteId: 1,
+      sessionId: "gone-session",
+      position: 0,
+    };
+
+    const result = await service.reportExposures(7, [event]);
+
+    expect(exposureLogger.logClientEvents).toHaveBeenCalledWith(
+      7,
+      [event],
+      new Map(),
+    );
+    expect(result).toEqual({ accepted: 1, duplicate: 0, rejected: 0 });
+  });
+
+  // 测试点：单批会话数超过上限时，第 9 个及以后的会话事件按异常拒绝。
+  // 预置：9 个不同会话各一条事件；步骤：上报；
+  // 预期：写入器只收到前 8 条、rejected=1。
+  it("capsSessionLookupsPerBatchAndRejectsAnomalousExtraSessions", async () => {
+    const events = Array.from({ length: 9 }, (_, index) => ({
+      eventId: "session-" + index + ":" + (index + 1),
+      noteId: index + 1,
+      sessionId: "session-" + index,
+      position: 0,
+    }));
+
+    const result = await service.reportExposures(7, events);
+
+    expect(exposureLogger.logClientEvents.mock.calls[0]?.[1]).toHaveLength(8);
+    expect(result).toEqual({ accepted: 8, duplicate: 0, rejected: 1 });
   });
 
   // 测试点：匿名会话应以 null 用户运行完整召回链路，且 Redis ownerId 落为 "0"。
@@ -368,16 +490,25 @@ describe("FeedServiceTest", () => {
 
 /**
  * 构造内存化 RedisClient 替身，模拟真实依赖中的两类结构：
- * - sessionMap：会话 hash 字段（userId/expiresAt/resultsReady 等），
+ * - sessionMap：默认会话（primaryKey）的 hash 字段（userId/expiresAt/resultsReady 等），
  *   闭包共享引用，用例可在运行中篡改以构造状态不一致场景；
  * - cachedResults：重排快照 List，rpush/lrange/exists/del 直接读写该数组。
- * 简化假设：忽略 key 参数（单会话场景）、无 TTL 过期语义、lrange 不支持负索引。
- * 可配置项：sessionMap/cachedResults 由调用方持有引用，便于预置状态与事后断言。
+ * 简化假设：无 TTL 过期语义、lrange 不支持负索引。
+ * 多会话：hset 以 key 分桶登记 hash，非 primaryKey 不镜像到 sessionMap，
+ * 便于断言「他人会话」与「已过期会话」两条分支。
  */
 function createFeedRedisMock(
   sessionMap: Map<string, string>,
   cachedResults: string[],
+  primaryKey: string,
 ) {
+  const hashes = new Map<string, Map<string, string>>();
+  const readField = (key: string, field: string): string | null => {
+    const fromHash = hashes.get(key)?.get(field);
+    if (fromHash !== undefined) return fromHash;
+    // 只有默认会话回落到共享 sessionMap；其余 key 必须显式登记，模拟真实的按 key 隔离。
+    return key === primaryKey ? (sessionMap.get(field) ?? null) : null;
+  };
   return {
     hset: vi.fn(
       async (
@@ -385,18 +516,27 @@ function createFeedRedisMock(
         field: string | Record<string, string>,
         value?: string,
       ) => {
-        if (typeof field === "string") {
-          sessionMap.set(field, value ?? "");
-        } else {
-          for (const [f, v] of Object.entries(field)) {
-            sessionMap.set(f, v);
+        let hash = hashes.get(key);
+        if (hash == null) {
+          hash = new Map<string, string>();
+          hashes.set(key, hash);
+        }
+        const entries =
+          typeof field === "string"
+            ? [[field, value ?? ""] as const]
+            : Object.entries(field);
+        for (const [name, content] of entries) {
+          hash.set(name, content);
+          if (key === primaryKey) {
+            sessionMap.set(name, content);
           }
         }
         return 1;
       },
     ),
-    hget: vi.fn(
-      async (key: string, field: string) => sessionMap.get(field) ?? null,
+    hget: vi.fn(async (key: string, field: string) => readField(key, field)),
+    hmget: vi.fn(async (key: string, ...fields: string[]) =>
+      fields.map((field) => readField(key, field)),
     ),
     hgetall: vi.fn(async () => Object.fromEntries(sessionMap)),
     hdel: vi.fn(async (key: string, ...fields: string[]) => {

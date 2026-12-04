@@ -451,7 +451,8 @@ CREATE TABLE IF NOT EXISTS feed_exposure (
     event_id      VARCHAR(64),
     source        VARCHAR(16) NOT NULL DEFAULT 'PAGE',
     dwell_ms      INT NOT NULL DEFAULT 0,
-    visible_ratio DOUBLE PRECISION
+    visible_ratio DOUBLE PRECISION,
+    policy_version VARCHAR(64) NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_feed_exposure_user_time ON feed_exposure(user_id, exposed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_feed_exposure_exp_bucket_time ON feed_exposure(experiment, bucket, exposed_at DESC);
@@ -459,3 +460,4 @@ CREATE INDEX IF NOT EXISTS idx_feed_exposure_note_time ON feed_exposure(note_id,
 -- 幂等键：唯一索引把 NULL 视为互不相等，PAGE 行（event_id IS NULL）可无限多行。
 CREATE UNIQUE INDEX IF NOT EXISTS uq_feed_exposure_user_event ON feed_exposure(user_id, event_id);
 CREATE INDEX IF NOT EXISTS idx_feed_exposure_client_time ON feed_exposure(user_id, exposed_at DESC) WHERE source = 'CLIENT';
+CREATE INDEX IF NOT EXISTS idx_feed_exposure_client_policy_time ON feed_exposure(policy_version, exposed_at DESC) WHERE source = 'CLIENT';

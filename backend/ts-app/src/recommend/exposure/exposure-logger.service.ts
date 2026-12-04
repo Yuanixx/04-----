@@ -19,22 +19,25 @@ const ROWS_PER_STATEMENT = 100;
  *
  * <p>source 写死为 PAGE：服务端「返回了一页」只能证明候选曝光，不能证明用户看见，
  * 训练与负样本必须只认客户端可视区确认的 CLIENT 行。
+ *
+ * <p>policy_version 由服务端在快照构建时解析（召回空间 + 排序契约），客户端不可自报；
+ * 离线归因与反事实评估按该列分组即可复现当时的候选集与排序口径。
  */
 const PAGE_INSERT_PREFIX =
-  "INSERT INTO feed_exposure (user_id, session_id, note_id, position, experiment, bucket, source) VALUES ";
+  "INSERT INTO feed_exposure (user_id, session_id, note_id, position, experiment, bucket, policy_version, source) VALUES ";
 
-/** 单行占位符；source 用字面量 'PAGE'，避免把常量混进绑定参数序列。 */
-const PAGE_ROW_PLACEHOLDER = "(?, ?, ?, ?, ?, ?, 'PAGE')";
+/** 单行占位符；source 用字面量 'PAGE'，其余 7 个值走绑定参数。 */
+const PAGE_ROW_PLACEHOLDER = "(?, ?, ?, ?, ?, ?, ?, 'PAGE')";
 
 /**
  * 客户端可视曝光批量写入：带 event_id 幂等键，重复上报由
  * ON CONFLICT (user_id, event_id) DO NOTHING 吞掉，返回受影响行数即真实新增数。
  */
 const CLIENT_INSERT_PREFIX =
-  "INSERT INTO feed_exposure (user_id, session_id, note_id, position, experiment, bucket, event_id, source, dwell_ms, visible_ratio) VALUES ";
+  "INSERT INTO feed_exposure (user_id, session_id, note_id, position, experiment, bucket, policy_version, event_id, source, dwell_ms, visible_ratio) VALUES ";
 
-/** 单行占位符；source 用字面量 'CLIENT'，其余 9 个值走绑定参数。 */
-const CLIENT_ROW_PLACEHOLDER = "(?, ?, ?, ?, ?, ?, ?, 'CLIENT', ?, ?)";
+/** 单行占位符；source 用字面量 'CLIENT'，其余 10 个值走绑定参数。 */
+const CLIENT_ROW_PLACEHOLDER = "(?, ?, ?, ?, ?, ?, ?, ?, 'CLIENT', ?, ?)";
 
 /** 客户端上报的一条可视曝光。 */
 export interface ClientExposureEvent {
@@ -80,12 +83,14 @@ export class ExposureLoggerService {
    * {@link logClientEvents} 的 CLIENT 行。
    *
    * <p>position 使用页内下标（0 起），与离线 CTR 偏差分析需要的展示位置一致。
+   * policyVersion 由调用方从会话快照读取，服务端解析、客户端不可自报。
    * 无登录用户、空列表或数据库不可用时返回 0，调用方无需感知差异。
    */
   async logPage(
     userId: number | null,
     sessionId: string,
     noteIds: readonly number[],
+    policyVersion: string,
   ): Promise<number> {
     if (userId == null || userId <= 0 || noteIds.length === 0) return 0;
     try {
@@ -104,6 +109,7 @@ export class ExposureLoggerService {
             start + index,
             resolution.experiment,
             resolution.bucket,
+            policyVersion,
           );
         }
         const affected = await this.executor.update(
@@ -129,11 +135,13 @@ export class ExposureLoggerService {
    *
    * @param userId 登录用户 ID；匿名调用直接返回零计数（没有稳定身份无法归因）
    * @param events 一批上报事件，调用方需已按批大小上限截断
+   * @param policyBySession 会话 → 策略号映射；由服务端从会话快照读取，缺失时落空串
    * @returns accepted/duplicate/rejected 三类计数
    */
   async logClientEvents(
     userId: number | null,
     events: readonly ClientExposureEvent[],
+    policyBySession: ReadonlyMap<string, string> = new Map(),
   ): Promise<ClientExposureResult> {
     const result: ClientExposureResult = {
       accepted: 0,
@@ -187,6 +195,7 @@ export class ExposureLoggerService {
             event.position,
             resolution.experiment,
             resolution.bucket,
+            policyBySession.get(event.sessionId) ?? "",
             event.eventId,
             event.dwellMs ?? 0,
             event.visibleRatio ?? null,

@@ -3,10 +3,11 @@
 
 断言链（全部打在真实 PostgreSQL + 真实后端上）：
 
-1. 登录后创建 Feed 会话并拉一页，服务端写出 ``source='PAGE'`` 的候选曝光；
+1. 登录后创建 Feed 会话并拉一页，服务端写出 ``source='PAGE'`` 的候选曝光，
+   响应里的 ``policyVersion`` 必须非空且与库内 PAGE/CLIENT 行一致；
 2. 只对首页前两条笔记上报 ``source='CLIENT'`` 可视曝光，返回 accepted=2；
 3. 同一批 ``eventId`` 原样重发，返回 accepted=0 / duplicate=2，库内行数不增加；
-4. 不可见笔记（不存在的 noteId）被拒，不落库；
+4. 不可见笔记（不存在的 noteId）被拒，不落库；他人会话的上报同样被拒；
 5. 未登录上报返回 401，空批返回 400；
 6. 写入一条曝光后的点赞事实，供 ``backend/scripts/export_training_events.py`` 归因。
 
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -35,6 +37,9 @@ DEFAULT_PASSWORD = "exposure-smoke-pass-123"
 DEFAULT_NICKNAME = "曝光冒烟用户"
 DEFAULT_PAGE_SIZE = 10
 MISSING_NOTE_ID = 999_999_999
+# 策略号格式：<召回空间 model@version>|<排序策略>，两段都只允许安全字符。
+POLICY_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9_.:@+-]{1,32}\|[A-Za-z0-9_.:@+-]{1,32}$")
+MAX_POLICY_VERSION_LENGTH = 64
 
 
 # --------------------------------------------------------------------------- #
@@ -122,14 +127,29 @@ def count_page_rows(dsn: str, user_id: int, session_id: str) -> int:
         connection.close()
 
 
+def fetch_page_policies(dsn: str, user_id: int, session_id: str) -> list[str]:
+    """取同一会话 PAGE 行的策略号，用于断言整页口径一致。"""
+    connection = connect(dsn)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT policy_version FROM feed_exposure "
+                "WHERE user_id = %s AND session_id = %s AND source = 'PAGE'",
+                (user_id, session_id),
+            )
+            return [str(row[0]) for row in cursor.fetchall()]
+    finally:
+        connection.close()
+
+
 def fetch_client_rows(dsn: str, user_id: int, event_ids: Sequence[str]) -> list[tuple]:
-    """取客户端上报的曝光行，用于断言来源、幂等与实验字段。"""
+    """取客户端上报的曝光行，用于断言来源、幂等、实验字段与策略号。"""
     connection = connect(dsn)
     try:
         with connection.cursor() as cursor:
             cursor.execute(
                 "SELECT event_id, source, note_id, position, experiment, bucket, "
-                "       dwell_ms, visible_ratio "
+                "       dwell_ms, visible_ratio, policy_version "
                 "FROM feed_exposure "
                 "WHERE user_id = %s AND event_id = ANY(%s) "
                 "ORDER BY event_id",
@@ -163,12 +183,17 @@ def insert_like_interaction(dsn: str, user_id: int, note_id: int) -> None:
 # --------------------------------------------------------------------------- #
 # 在线流程
 # --------------------------------------------------------------------------- #
-def ensure_user(api_base_url: str, email: str, password: str) -> None:
+def ensure_user(
+    api_base_url: str,
+    email: str,
+    password: str,
+    nickname: str = DEFAULT_NICKNAME,
+) -> None:
     """注册冒烟账号；已存在（409）视为成功，保证脚本可重复执行。"""
     status, body = request_json(
         "POST",
         api_base_url + "/api/v1/auth/register",
-        payload={"nickname": DEFAULT_NICKNAME, "email": email, "password": password},
+        payload={"nickname": nickname, "email": email, "password": password},
     )
     if status in (200, 201):
         return
@@ -197,8 +222,8 @@ def login(api_base_url: str, email: str, password: str) -> tuple[int, str]:
 
 def fetch_feed_note_ids(
     api_base_url: str, token: str, page_size: int
-) -> tuple[str, list[int]]:
-    """创建一个会话并拉一页，返回 (sessionId, 前 page_size 条 noteId)。"""
+) -> tuple[str, list[int], str]:
+    """创建一个会话并拉一页，返回 (sessionId, 前 page_size 条 noteId, 策略号)。"""
     status, session = request_json(
         "POST", api_base_url + "/api/v1/feed/session", payload={}, token=token
     )
@@ -218,7 +243,14 @@ def fetch_feed_note_ids(
         raise AssertionError(f"拉取 Feed 失败: HTTP {status} {feed}")
     items = feed.get("items") or []
     note_ids = [int(item["noteId"]) for item in items if item.get("noteId")]
-    return session_id, note_ids
+    policy_version = feed.get("policyVersion")
+    if not isinstance(policy_version, str) or not policy_version:
+        raise AssertionError(f"Feed 响应缺少 policyVersion: {feed}")
+    if len(policy_version) > MAX_POLICY_VERSION_LENGTH:
+        raise AssertionError(f"policyVersion 超过列宽上限: {policy_version!r}")
+    if not POLICY_VERSION_PATTERN.match(policy_version):
+        raise AssertionError(f"policyVersion 格式非法: {policy_version!r}")
+    return session_id, note_ids, policy_version
 
 
 def report(api_base_url: str, token: str | None, events: list[dict[str, Any]]) -> tuple[int, Any]:
@@ -246,7 +278,9 @@ def verify(api_base_url: str, dsn: str, email: str, password: str, page_size: in
     """执行完整断言链，返回一份可直接写进证据的摘要。"""
     ensure_user(api_base_url, email, password)
     user_id, token = login(api_base_url, email, password)
-    session_id, note_ids = fetch_feed_note_ids(api_base_url, token, page_size)
+    session_id, note_ids, policy_version = fetch_feed_note_ids(
+        api_base_url, token, page_size
+    )
     if len(note_ids) < 2:
         raise AssertionError(f"Feed 返回笔记不足 2 条（实际 {len(note_ids)}），无法构造曝光批次")
     target = note_ids[:2]
@@ -272,7 +306,17 @@ def verify(api_base_url: str, dsn: str, email: str, password: str, page_size: in
     rows = fetch_client_rows(dsn, user_id, [event["eventId"] for event in events])
     if len(rows) != 2:
         raise AssertionError(f"CLIENT 曝光行数应为 2（幂等生效），实际 {len(rows)}: {rows}")
-    for event_id, source, note_id, position, experiment, bucket, dwell_ms, ratio in rows:
+    for (
+        event_id,
+        source,
+        note_id,
+        position,
+        experiment,
+        bucket,
+        dwell_ms,
+        ratio,
+        row_policy,
+    ) in rows:
         if source != "CLIENT":
             raise AssertionError(f"event_id={event_id} 的 source 应为 CLIENT，实际 {source}")
         if int(note_id) not in target:
@@ -287,10 +331,19 @@ def verify(api_base_url: str, dsn: str, email: str, password: str, page_size: in
             raise AssertionError(f"event_id={event_id} 未带 dwellMs 时应落 0，实际 {dwell_ms}")
         if ratio is None or not (0.0 <= float(ratio) <= 1.0):
             raise AssertionError(f"event_id={event_id} 的 visible_ratio 异常: {ratio}")
+        if str(row_policy) != policy_version:
+            raise AssertionError(
+                f"event_id={event_id} 的策略号应为 {policy_version!r}，实际 {row_policy!r}"
+            )
 
     page_rows = count_page_rows(dsn, user_id, session_id)
     if page_rows < 2:
         raise AssertionError(f"同一会话应存在 PAGE 候选曝光行，实际 {page_rows}")
+    for page_policy in fetch_page_policies(dsn, user_id, session_id):
+        if page_policy != policy_version:
+            raise AssertionError(
+                f"PAGE 行策略号应为 {policy_version!r}，实际 {page_policy!r}"
+            )
 
     # 不可见笔记（不存在）必须被拒，且不产生行。
     missing_event = {
@@ -303,6 +356,15 @@ def verify(api_base_url: str, dsn: str, email: str, password: str, page_size: in
     assert_report_result(status, body, {"accepted": 0, "duplicate": 0, "rejected": 1}, "不可见笔记")
     if fetch_client_rows(dsn, user_id, [missing_event["eventId"]]):
         raise AssertionError("不可见笔记不应落库")
+
+    # 他人会话：另一个用户拿同一 eventId 上报，必须被拒且不产生该用户的行。
+    other_email = "other-" + email
+    ensure_user(api_base_url, other_email, password, nickname=DEFAULT_NICKNAME + "B")
+    other_user_id, other_token = login(api_base_url, other_email, password)
+    status, body = report(api_base_url, other_token, events)
+    assert_report_result(status, body, {"accepted": 0, "duplicate": 0, "rejected": 2}, "他人会话")
+    if fetch_client_rows(dsn, other_user_id, [event["eventId"] for event in events]):
+        raise AssertionError("他人会话的曝光不应落库")
 
     # 鉴权边界：匿名上报必须 401。
     status, body = report(api_base_url, None, events)
@@ -321,9 +383,11 @@ def verify(api_base_url: str, dsn: str, email: str, password: str, page_size: in
         "userId": user_id,
         "sessionId": session_id,
         "noteIds": target,
+        "policyVersion": policy_version,
         "clientRows": len(rows),
         "pageRows": page_rows,
         "idempotentReplay": "accepted=0,duplicate=2",
+        "foreignSessionRejected": 2,
         "attributionSeed": {"noteId": target[0], "eventType": "like"},
     }
 

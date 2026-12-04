@@ -6,6 +6,7 @@
 import { Inject, Injectable } from "@nestjs/common";
 import { randomUUID } from "crypto";
 import { BusinessException } from "../../common/exceptions/business-exception";
+import { toErrorMessage } from "../../common/utils/errors";
 import {
   parseDoubleStrict,
   parseLongStrict,
@@ -15,7 +16,12 @@ import { RecallOrchestrator } from "../../recommend/recall/recall-orchestrator";
 import type { RerankedNote } from "../../recommend/rerank/rerank.service";
 import { RerankService } from "../../recommend/rerank/rerank.service";
 import { SeenFilterService } from "../../recommend/seen/seen-filter.service";
-import { ExposureLoggerService } from "../../recommend/exposure/exposure-logger.service";
+import {
+  type ClientExposureEvent,
+  type ClientExposureResult,
+  ExposureLoggerService,
+} from "../../recommend/exposure/exposure-logger.service";
+import { RecommendationPolicyService } from "../../recommend/policy/recommendation-policy.service";
 import type { RedisClient } from "../../redis/redis.provider";
 import { REDIS } from "../../redis/redis.provider";
 import { FeedItemAssembler } from "./feed-item-assembler";
@@ -40,6 +46,8 @@ export interface FeedResponse {
   hasMore: boolean;
   channelCounts: Record<string, number>;
   timing: Record<string, number>;
+  /** 生成本页快照的策略号（召回空间|排序契约）；客户端只读，不可回传。 */
+  policyVersion: string;
 }
 
 /**
@@ -55,6 +63,10 @@ export class FeedService {
   private static readonly SNAPSHOT_LOCK_STRIPES = 256;
   private static readonly RESULTS_READY_FIELD = "resultsReady";
   private static readonly RESULTS_COUNT_FIELD = "resultsCount";
+  /** 会话 hash 中记录「快照由哪套策略生成」的字段，曝光行按此打标。 */
+  private static readonly POLICY_VERSION_FIELD = "policyVersion";
+  /** 单批曝光最多为多少个会话解析策略；正常一批只含一个会话，超出视为异常上报。 */
+  private static readonly MAX_POLICY_LOOKUP_SESSIONS = 8;
 
   /**
    * 每个 session 一条进行中的快照构建 promise（快照锁）。等价于 Java 的
@@ -74,6 +86,7 @@ export class FeedService {
     private readonly feedItemAssembler: FeedItemAssembler,
     private readonly seenFilter: SeenFilterService,
     private readonly exposureLogger: ExposureLoggerService,
+    private readonly recommendationPolicy: RecommendationPolicyService,
   ) {}
 
   /**
@@ -145,11 +158,16 @@ export class FeedService {
 
     const items = await this.feedItemAssembler.assemble(page);
     await this.markSeen(sid, userId, items);
+    // 策略号在快照构建时写入会话；这里只读，保证 PAGE/CLIENT 两种曝光口径一致。
+    const policyVersion =
+      (await this.redis.hget(sessionKey, FeedService.POLICY_VERSION_FIELD)) ??
+      "";
     // 曝光事实独立于已看过滤：写入 experiment/bucket 供离线 A/B 分析，失败只告警。
     await this.exposureLogger.logPage(
       userId,
       sid,
       items.map((item) => item.noteId),
+      policyVersion,
     );
 
     const nextCursor = hasMore ? String(offset + page.length) : null;
@@ -161,7 +179,80 @@ export class FeedService {
       hasMore,
       channelCounts: Object.fromEntries(metrics.channelCounts),
       timing: metrics.toTiming(totalTime),
+      policyVersion,
     };
+  }
+
+  /**
+   * 上报一批客户端可视曝光。
+   *
+   * <p>策略号由服务端在快照构建时写入会话 hash，客户端无法自报；会话过期时仍保留曝光
+   * 事实，但策略号为空串。会话存在且属于其他用户的事件直接拒绝，避免把曝光事实挂到
+   * 别人的会话上；单批超过 {@link MAX_POLICY_LOOKUP_SESSIONS} 个会话的部分同样拒绝
+   * （正常一批只来自一个会话，多会话是异常上报）。
+   *
+   * @param userId 当前登录用户 ID（端点已要求登录）
+   * @param events 客户端上报的曝光事件
+   * @returns accepted/duplicate/rejected 计数；rejected 含会话归属不符的事件
+   */
+  async reportExposures(
+    userId: number,
+    events: readonly ClientExposureEvent[],
+  ): Promise<ClientExposureResult> {
+    const policyBySession = new Map<string, string>();
+    const rejectedSessions = new Set<string>();
+    const sessionIds = Array.from(
+      new Set(events.map((event) => event.sessionId)),
+    );
+    for (let index = 0; index < sessionIds.length; index++) {
+      const sessionId = sessionIds[index];
+      // 守卫仅为满足 noUncheckedIndexedAccess。
+      if (sessionId == null) continue;
+      if (index >= FeedService.MAX_POLICY_LOOKUP_SESSIONS) {
+        rejectedSessions.add(sessionId);
+        continue;
+      }
+      try {
+        const [ownerRaw, policyRaw] = await this.redis.hmget(
+          "feed:session:" + sessionId,
+          "userId",
+          FeedService.POLICY_VERSION_FIELD,
+        );
+        if (
+          ownerRaw != null &&
+          ownerRaw !== "0" &&
+          ownerRaw !== String(userId)
+        ) {
+          rejectedSessions.add(sessionId);
+          continue;
+        }
+        if (policyRaw != null && policyRaw !== "") {
+          policyBySession.set(sessionId, policyRaw);
+        }
+      } catch (err) {
+        // 会话读取失败只是失去策略标签，不能因此丢弃真实的曝光事实。
+        console.warn(
+          "[feed] session policy lookup failed: " + toErrorMessage(err),
+        );
+      }
+    }
+
+    const accepted: ClientExposureEvent[] = [];
+    let rejectedBySession = 0;
+    for (const event of events) {
+      if (rejectedSessions.has(event.sessionId)) {
+        rejectedBySession++;
+        continue;
+      }
+      accepted.push(event);
+    }
+    const result = await this.exposureLogger.logClientEvents(
+      userId,
+      accepted,
+      policyBySession,
+    );
+    result.rejected += rejectedBySession;
+    return result;
   }
 
   /** 校验调用方页大小，显式越过 1 到 50 的边界直接拒绝。 */
@@ -265,9 +356,12 @@ export class FeedService {
     const rerankTime = Date.now() - rerankStart;
 
     await this.cacheRankedResults(resultsKey, reranked);
+    // 策略号在快照内解析一次：同一会话的多页曝光共享同一口径，刷新重建时才更新。
+    const policyVersion = await this.recommendationPolicy.current();
     await this.redis.hset(sessionKey, {
       [FeedService.RESULTS_READY_FIELD]: "true",
       [FeedService.RESULTS_COUNT_FIELD]: String(reranked.length),
+      [FeedService.POLICY_VERSION_FIELD]: policyVersion,
     });
     await this.redis.expire(sessionKey, FeedService.SESSION_TTL_MINUTES * 60);
     return new SnapshotMetrics(

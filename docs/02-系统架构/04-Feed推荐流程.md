@@ -135,9 +135,15 @@ score = ctr^0.20
 | `PAGE` | `GET /feed` 组装完一页后 | 服务端把这条笔记放进了返回页 | 否 |
 | `CLIENT` | `POST /api/v1/feed/exposure` | 卡片进入可视区 ≥50%、停留 ≥500ms | 是 |
 
-CLIENT 行由前端 `useExposureReporter` 生成：IntersectionObserver 观测瀑布流卡片，`eventId = ${sessionId}:${noteId}` 固定不变，2s 一批上报；服务端按 `(user_id, event_id)` 唯一索引做 `ON CONFLICT DO NOTHING`，返回 `{accepted, duplicate, rejected}`。拒绝来源有三类：字段非法、批内重复、笔记不再是 `APPROVED+PUBLIC`（避免下架内容继续产生负样本）。
+CLIENT 行由前端 `useExposureReporter` 生成：IntersectionObserver 观测瀑布流卡片，`eventId = ${sessionId}:${noteId}` 固定不变，2s 一批上报；服务端按 `(user_id, event_id)` 唯一索引做 `ON CONFLICT DO NOTHING`，返回 `{accepted, duplicate, rejected}`。拒绝来源有四类：字段非法、批内重复、笔记不再是 `APPROVED+PUBLIC`（避免下架内容继续产生负样本）、会话属于其他用户或单批会话数异常（避免把曝光挂到别人的会话上）。
 
 这条设计修掉的是「返回页面即曝光」的污染：首屏之外的卡片从未进入视口却会被计为曝光，据其生成的未点击负样本会把用户真正喜欢的内容标成负例。PAGE 行保留下来只服务 A/B 分桶完整性（SRM）与位置偏差基数。
+
+### 策略号：policy_version
+
+快照构建时，`RecommendationPolicyService` 把「召回空间 + 排序契约」解析成策略号 `<model@version>|<排序策略>`（如 `two-tower-v1@1|coarse-v1+fine-v2`），写入会话 hash 的 `policyVersion` 字段，并随 `GET /feed` 响应返回。PAGE 行在返回页面时读取该字段；CLIENT 行在上报时按 `sessionId` 回查同一字段。前段来自 `recall.vectorSpaceId` 解析后的真实空间（未知值回退双塔），后段允许运营通过 `rec:config` 的 `ranking.policyVersion` 覆盖，格式非法时回退契约默认值。
+
+客户端不可自报策略号：它决定离线按策略分组时的归属，若能伪造，A/B 与反事实评估就会把不同策略的样本混在一起。会话过期后 CLIENT 行仍会写入（曝光事实本身有效），但 `policy_version` 为空串，表示这批样本无法参与策略对比。
 
 ## 当前验收
 
