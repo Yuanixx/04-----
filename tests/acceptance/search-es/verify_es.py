@@ -17,12 +17,10 @@
 流程（全部走 HTTP，不读进程内对象）：
 a. 注册唯一用户并登录拿 access token（POST /api/v1/auth/register、/api/v1/auth/login）；
 b. 用 token 发布唯一前缀标题的笔记（POST /api/v1/notes）；
-c. 笔记创建时 status=PENDING，而搜索索引消费端只索引 APPROVED+PUBLIC；审核通过所需的
-   POST /api/v1/admin/audit/tasks/:id/review 与 POST /api/v1/admin/notes/:id/status 均受
-   @Roles('ADMIN') 保护，公共注册只能得到 USER 角色，无法拿到 ADMIN JWT。因此本脚本按
-   验收任务约定改用 ES REST 直接写入 APPROVED 快照（与 NoteSearchRepository.save 的文档
-   结构一致），等价于审核通过后的索引态；note_created/note_status_changed -> 索引/删除
-   的消费链路由 backend/ts-app 单元测试覆盖；
+c. 笔记创建时 status=PENDING，搜索索引消费端只索引 APPROVED+PUBLIC；本脚本验的是“读路径”：
+   按验收任务约定改用 ES REST 直接写入 APPROVED 快照（与 NoteSearchRepository.save 的文档
+   结构一致），等价于审核通过后的索引态。写路径（管理端改状态 -> Kafka -> 消费者 -> ES、
+   坏事件死信与重放停放）由同目录的 verify_es_kafka.py 走真实 broker 验收；
 d. 轮询 GET /api/v1/search?q=<前缀>（查询参数名以 SearchQueryDto 的 q 为准）直到命中；
 e. 断言命中结果包含该笔记且 likeCount 为数字；
 f. 直查 ES GET /notes/_search 断言文档存在且 status=APPROVED；

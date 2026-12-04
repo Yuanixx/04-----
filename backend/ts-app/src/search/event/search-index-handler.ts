@@ -1,7 +1,7 @@
 /**
  * @file search-index-handler.ts
  * @brief 搜索索引事件处理器：note_created/status_changed 的建索引/驱逐与 DLQ 重放。
- * @description 故障语义：DLQ 成功持久化后才 acknowledge 原消息；DLQ broker 失败则上抛不 ack。APPROVED 但库中查不到合格记录→删除旧索引文档而非重建；未知状态直接 DLQ 不触碰索引。replayFromDlq 复用核心逻辑，重放仍失败保持未确认且不二次入 DLQ。
+ * @description 故障语义：DLQ 成功持久化后才 acknowledge 原消息；DLQ broker 失败则上抛不 ack。APPROVED 但库中查不到合格记录→删除旧索引文档而非重建；未知状态直接 DLQ 不触碰索引。replayFromDlq 复用核心逻辑，重放失败按 replayAttempts 退避重投、达上限停放到 parked topic，因此毒丸消息不会永久阻塞 DLQ 分区。
  */
 import { Inject, Injectable } from "@nestjs/common";
 import { toErrorMessage } from "../../common/utils/errors";
@@ -36,13 +36,24 @@ interface NoteSnapshotRow {
  * 搜索索引消费处理逻辑（可单测，不依赖真实 Kafka），对应 Java SearchIndexConsumer 的业务体。
  * 监听笔记创建和状态事件，并从 PostgreSQL 读取 APPROVED + PUBLIC 快照写入 ES。
  * 该链路没有 outbox 或周期性重建；坏事件和 ES/DB 异常会先写入 search_index_dlq，
- * broker 确认后才确认原 offset。DLQ 消息可由 replayFromDlq 重放回原处理逻辑；
- * DLQ 仍不能替代可审计的 outbox 与全量对账。
+ * broker 确认后才确认原 offset。DLQ 消息可由 replayFromDlq 重放回原处理逻辑：
+ * 重放失败按 replayAttempts 退避后重新入队，达到上限后停放到 search_index_dlq_parked，
+ * 因此单条毒丸消息不会永久阻塞 DLQ 分区。DLQ 仍不能替代可审计的 outbox 与全量对账。
  */
 @Injectable()
 export class SearchIndexHandler {
   /** 死信队列 topic：坏事件与处理异常先落到这里，broker 确认后才放行原 offset。 */
   static readonly DLQ_TOPIC = "search_index_dlq";
+  /**
+   * 终态停放 topic：重放连续失败达到 {@code MAX_REPLAY_ATTEMPTS} 后落到这里。
+   * 停放本身是“人工处理队列”，不再自动消费，避免毒丸消息（永远无法成功的事件）
+   * 在 DLQ 分区上无限重投，把后续所有可重放消息一起堵死。
+   */
+  static readonly DLQ_PARKED_TOPIC = "search_index_dlq_parked";
+  /** 单条消息最多自动重放次数：超过即停放，等待人工定位根因后重置计数重新投递。 */
+  static readonly MAX_REPLAY_ATTEMPTS = 3;
+  /** 重放退避基数：第 N 次失败后等待 N × 该值再入队，给 ES/PG 短暂恢复窗口。 */
+  static readonly REPLAY_BACKOFF_MS = 250;
   /** 合法状态白名单：未知状态视为坏事件进 DLQ，绝不据此误删索引文档。 */
   private static readonly NOTE_STATUSES = new Set([
     "PENDING",
@@ -154,9 +165,12 @@ export class SearchIndexHandler {
 
   /**
    * 从 {@code search_index_dlq} 重放一条失败消息：解析 DLQ 信封（与行为域一致的
-   * {originalTopic, originalMessage, error, timestamp} 格式），把 originalMessage 按
-   * originalTopic 重新交给对应核心处理逻辑。成功则 ack 推进 DLQ offset；失败不 ack、
-   * 不二次写 DLQ（避免失败消息在两条链路间死循环），消息保留在 DLQ 等待下一次重放。
+   * {originalTopic, originalMessage, error, timestamp} 格式，另带 replayAttempts），
+   * 把 originalMessage 按 originalTopic 重新交给对应核心处理逻辑。
+   * 成功则 ack 推进 DLQ offset；失败时不把消息留在原地反复重投——那样单条毒丸消息会
+   * 永久阻塞该分区、让后续可重放消息全部饿死——而是交给 {@link retryOrPark}：
+   * 带 replayAttempts+1 退避重新入队，达到 {@code MAX_REPLAY_ATTEMPTS} 后停放到
+   * {@code search_index_dlq_parked}，两种分支都只有在 broker 确认后才 ack。
    */
   async replayFromDlq(
     message: string,
@@ -190,16 +204,68 @@ export class SearchIndexHandler {
       } else {
         await this.processNoteStatusChanged(originalMessage);
       }
-      // 重放成功才推进 DLQ 自身的 offset；失败已在上方抛出，消息保留等待下次重放。
+      // 重放成功才推进 DLQ 自身的 offset。
       ack.acknowledge();
       console.debug(
         `Replayed search index DLQ message: topic=${originalTopic}`,
       );
     } catch (e) {
+      // 重放失败：日志不打印原文，完整内容随重新入队/停放的消息保留。
       console.error(
         `Failed to replay search index DLQ message: ${toErrorMessage(e)}`,
       );
-      throw e;
+      await this.retryOrPark(message, e, ack);
+    }
+  }
+
+  /**
+   * 重放失败的收口：未达上限则退避后重新入队（移到队尾，不阻塞其他消息），
+   * 达到上限则停放到 {@code search_index_dlq_parked} 等待人工处理。
+   * 两种分支都必须先让 broker 确认新消息，再 ack 原消息；broker 不可用时保持未确认，
+   * 由 Kafka 重投保证不丢。人工修复根因后重新投递时需把 replayAttempts 重置为 0。
+   */
+  private async retryOrPark(
+    message: string,
+    failure: unknown,
+    acknowledgment: SearchAcknowledgment,
+  ): Promise<void> {
+    // 信封可能本身已损坏：此时连 originalTopic 都取不到，按“原文即原始消息”停放，
+    // 保证毒丸消息仍可被人工看到，而不是永久占住 DLQ 分区。
+    const envelope = tryParseEventObject(message);
+    const attempts = Math.max(0, this.toLong(envelope?.replayAttempts) ?? 0);
+    const nextAttempts = attempts + 1;
+    const parked = nextAttempts >= SearchIndexHandler.MAX_REPLAY_ATTEMPTS;
+    const record = {
+      originalTopic:
+        typeof envelope?.originalTopic === "string"
+          ? envelope.originalTopic
+          : "",
+      originalMessage:
+        typeof envelope?.originalMessage === "string"
+          ? envelope.originalMessage
+          : message,
+      replayAttempts: nextAttempts,
+      error: toErrorMessage(failure),
+      timestamp: Date.now(),
+      parked,
+    };
+    try {
+      if (!parked) {
+        // 退避只影响本条消息，线性增长且上限很小，不会显著拉长分区停滞时间。
+        await this.delay(SearchIndexHandler.REPLAY_BACKOFF_MS * nextAttempts);
+      }
+      await this.withTimeout(
+        this.kafkaTemplate.send(
+          parked
+            ? SearchIndexHandler.DLQ_PARKED_TOPIC
+            : SearchIndexHandler.DLQ_TOPIC,
+          JSON.stringify(record),
+        ),
+        5000,
+      );
+      acknowledgment.acknowledge();
+    } catch (e) {
+      throw new Error("Failed to persist search index DLQ retry", { cause: e });
     }
   }
 
@@ -214,12 +280,15 @@ export class SearchIndexHandler {
     failure: unknown,
     acknowledgment: SearchAcknowledgment,
   ): Promise<void> {
-    // 信封结构：保留原始 topic 与完整原文，附错误摘要和时间戳，供人工排查与自动重放。
+    // 信封结构：保留原始 topic 与完整原文，附错误摘要和时间戳，供人工排查与自动重放；
+    // replayAttempts 从 0 起算，由 retryOrPark 递增并在达到上限时停放到 parked topic。
     const deadLetter = {
       originalTopic,
       originalMessage,
+      replayAttempts: 0,
       error: toErrorMessage(failure),
       timestamp: Date.now(),
+      parked: false,
     };
     try {
       // 限时等待 broker 确认：超时视为 DLQ 写入失败，不 ack 原消息。
@@ -329,6 +398,14 @@ export class SearchIndexHandler {
       if (timer) clearTimeout(timer);
     });
   }
+
+  /** 重放退避等待；定时器 unref，停机时不必等满退避窗口。 */
+  private delay(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      timer.unref();
+    });
+  }
 }
 
 /** 解析事件 JSON 并校验顶层必须是对象；解析失败或顶层为数组/原始值直接抛错进入 DLQ。 */
@@ -346,4 +423,13 @@ function parseEventObject(message: string): Record<string, unknown> {
     throw new Error("Event must be a JSON object");
   }
   return parsed as Record<string, unknown>;
+}
+
+/** 宽松解析：信封本身损坏时用于尽力保留可读字段，解析失败返回 null 而不是抛错。 */
+function tryParseEventObject(message: string): Record<string, unknown> | null {
+  try {
+    return parseEventObject(message);
+  } catch {
+    return null;
+  }
 }

@@ -63,11 +63,27 @@ export class NoteSearchRepository {
   /**
    * 按笔记 ID 从 notes 索引删除文档（对应 Java repository.deleteById）。
    * 与 save 相同的启用守卫：ES 关闭时抛错上传播，触发消费侧 DLQ 流程。
+   * 文档本就不存在时删除的目标状态已满足，404 视为成功：否则重复的“不可见状态”事件
+   * 与 DLQ 重放会因为幂等删除把正常流程推进死信队列。
    */
   async deleteById(noteId: number): Promise<void> {
     if (!this.client) {
       throw new Error("Elasticsearch is not enabled");
     }
-    await this.client.delete({ index: "notes", id: String(noteId) });
+    try {
+      await this.client.delete({ index: "notes", id: String(noteId) });
+    } catch (error) {
+      if (isDocumentMissing(error)) return;
+      throw error;
+    }
   }
+}
+
+/** 识别 ES 文档不存在：客户端在 v8/v9 可能抛 ResponseError（顶层 statusCode）或返回带 meta 的错误对象。 */
+function isDocumentMissing(error: unknown): boolean {
+  if (error == null || typeof error !== "object") return false;
+  const direct = (error as { statusCode?: unknown }).statusCode;
+  if (direct === 404) return true;
+  const meta = (error as { meta?: { statusCode?: unknown } }).meta;
+  return meta?.statusCode === 404;
 }

@@ -342,66 +342,140 @@ describe("SearchIndexHandler", () => {
     expect(acknowledge).toHaveBeenCalledTimes(1);
   });
 
-  // 测试点：重放仍失败时应异常上抛、不 ack、不二次写 DLQ，消息留在队列等待再次重放。
-  // 预置：executeQuery 拒绝；步骤：replayFromDlq 并捕获异常；
-  // 预期：reject "postgres offline"、indexNote/send 均未调用、ack 未被调用。
-  it("replay failure keeps the dlq message unacknowledged", async () => {
+  // 测试点：重放失败不应把消息留在原地（那会永久阻塞该分区），而应带尝试计数重新入队后 ack。
+  // 预置：executeQuery 拒绝；步骤：replayFromDlq 并捕获；预期：重投到 search_index_dlq、
+  // 信封 replayAttempts=1、不写 parked、ack 恰一次、索引未被调用。
+  it("replay failure requeues with an incremented attempt counter", async () => {
     const { indexNote, executeQuery, send, acknowledge, handler, ack } =
       createHandler();
     executeQuery.mockRejectedValue(new Error("postgres offline"));
+
+    await handler.replayFromDlq(
+      JSON.stringify({
+        originalTopic: "note_created",
+        originalMessage: '{"noteId":42}',
+        replayAttempts: 0,
+        error: "postgres offline",
+        timestamp: 1752710000000,
+      }),
+      "search_index_dlq",
+      ack,
+    );
+
+    expect(indexNote).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith("search_index_dlq", expect.any(String));
+    const requeued = JSON.parse(
+      send.mock.calls[0][1] as string,
+    ) as Record<string, unknown>;
+    expect(requeued.originalTopic).toBe("note_created");
+    expect(requeued.originalMessage).toBe('{"noteId":42}');
+    expect(requeued.replayAttempts).toBe(1);
+    expect(requeued.parked).toBe(false);
+    expect(acknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  // 测试点：连续失败达到上限后应停放到 parked topic 并 ack，彻底让出 DLQ 分区。
+  // 预置：信封 replayAttempts=2（下一次即第 3 次）且 executeQuery 拒绝；
+  // 预期：只写 search_index_dlq_parked、parked=true、replayAttempts=3、ack 恰一次。
+  it("replay failure at the attempt limit parks the message", async () => {
+    const { executeQuery, send, acknowledge, handler, ack } = createHandler();
+    executeQuery.mockRejectedValue(new Error("postgres offline"));
+
+    await handler.replayFromDlq(
+      JSON.stringify({
+        originalTopic: "note_status_changed",
+        originalMessage: '{"noteId":42,"status":"APPROVED"}',
+        replayAttempts: 2,
+        error: "postgres offline",
+        timestamp: 1752710000000,
+      }),
+      "search_index_dlq",
+      ack,
+    );
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(
+      "search_index_dlq_parked",
+      expect.any(String),
+    );
+    const parked = JSON.parse(send.mock.calls[0][1] as string) as Record<
+      string,
+      unknown
+    >;
+    expect(parked.parked).toBe(true);
+    expect(parked.replayAttempts).toBe(3);
+    expect(parked.originalMessage).toBe('{"noteId":42,"status":"APPROVED"}');
+    expect(acknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  // 测试点：DLQ 信封本身损坏时也应停放（保留原文），而不是留在分区里无限重投。
+  // 预置：信封体 "{"；步骤：replayFromDlq；
+  // 预期：写 search_index_dlq_parked、originalMessage 为损坏原文、ack 恰一次。
+  it("malformed dlq envelope is parked with the raw payload", async () => {
+    const { send, acknowledge, handler, ack } = createHandler();
+
+    await handler.replayFromDlq("{", "search_index_dlq", ack);
+
+    expect(send).toHaveBeenCalledWith(
+      "search_index_dlq_parked",
+      expect.any(String),
+    );
+    const parked = JSON.parse(send.mock.calls[0][1] as string) as Record<
+      string,
+      unknown
+    >;
+    expect(parked.originalMessage).toBe("{");
+    expect(parked.originalTopic).toBe("");
+    expect(acknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  // 测试点：信封里的 originalTopic 不受支持时属于永久失败，首次重放即停放并 ack。
+  // 预置：originalTopic="like_event" 的信封；预期：写 parked、ack 恰一次。
+  it("dlq envelope with unsupported original topic is parked", async () => {
+    const { send, acknowledge, handler, ack } = createHandler();
+
+    await handler.replayFromDlq(
+      JSON.stringify({
+        originalTopic: "like_event",
+        originalMessage: '{"noteId":42}',
+        replayAttempts: 0,
+        error: "wrong topic",
+        timestamp: 1752710000000,
+      }),
+      "search_index_dlq",
+      ack,
+    );
+
+    expect(send).toHaveBeenCalledWith(
+      "search_index_dlq_parked",
+      expect.any(String),
+    );
+    expect(acknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  // 测试点：重新入队本身失败（broker 不可用）时不得 ack，否则消息彻底丢失。
+  // 预置：send 拒绝（"kafka offline"）；步骤：重放一个必失败的信封；
+  // 预期：上抛 "search index DLQ retry"、acknowledge 未被调用。
+  it("requeue failure keeps the dlq message unacknowledged", async () => {
+    const { send, acknowledge, executeQuery, handler, ack } = createHandler();
+    executeQuery.mockRejectedValue(new Error("postgres offline"));
+    send.mockRejectedValue(new Error("kafka offline"));
 
     await expect(
       handler.replayFromDlq(
         JSON.stringify({
           originalTopic: "note_created",
           originalMessage: '{"noteId":42}',
+          replayAttempts: 0,
           error: "postgres offline",
           timestamp: 1752710000000,
         }),
         "search_index_dlq",
         ack,
       ),
-    ).rejects.toThrow("postgres offline");
+    ).rejects.toThrow("search index DLQ retry");
 
-    expect(indexNote).not.toHaveBeenCalled();
-    expect(send).not.toHaveBeenCalled();
-    expect(acknowledge).not.toHaveBeenCalled();
-  });
-
-  // 测试点：DLQ 信封本身损坏时应解析失败上抛，不 ack 也不重发。
-  // 预置：信封体 "{"；步骤：replayFromDlq 并捕获异常；
-  // 预期：reject、send 未被调用、ack 未被调用。
-  it("malformed dlq envelope is kept unacknowledged", async () => {
-    const { send, acknowledge, handler, ack } = createHandler();
-
-    await expect(
-      handler.replayFromDlq("{", "search_index_dlq", ack),
-    ).rejects.toThrow();
-
-    expect(send).not.toHaveBeenCalled();
-    expect(acknowledge).not.toHaveBeenCalled();
-  });
-
-  // 测试点：信封里的 originalTopic 不受支持时应拒绝重放并保持未确认。
-  // 预置：originalTopic="like_event" 的信封；步骤：replayFromDlq 并捕获异常；
-  // 预期：reject "Unsupported original topic"、send 未被调用、ack 未被调用。
-  it("dlq envelope with unsupported original topic is kept unacknowledged", async () => {
-    const { send, acknowledge, handler, ack } = createHandler();
-
-    await expect(
-      handler.replayFromDlq(
-        JSON.stringify({
-          originalTopic: "like_event",
-          originalMessage: '{"noteId":42}',
-          error: "wrong topic",
-          timestamp: 1752710000000,
-        }),
-        "search_index_dlq",
-        ack,
-      ),
-    ).rejects.toThrow("Unsupported original topic");
-
-    expect(send).not.toHaveBeenCalled();
     expect(acknowledge).not.toHaveBeenCalled();
   });
 });
