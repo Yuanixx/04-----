@@ -4,7 +4,7 @@
 
 ## 一句话口径
 
-Feed 已形成“Session 快照 → 七路召回 → 粗排/精排 → 重排 → DB 二次过滤 → 游标分页”的可运行闭环。模型不可用时使用确定性统计降级，不生成随机分数。MovieLens XGBoost coarse 与 DCN-V2 fine 都有真实 `candidate` 并完成独立 serving；fine 仍是 hash 特征/标签不完整的工程基线。主应用已用当前源码重建并通过 8/8 黑盒，但这不等于生产发布。
+Feed 已形成“Session 快照 → 八路召回 → 粗排/精排 → 重排 → DB 二次过滤 → 游标分页”的可运行闭环。模型不可用时使用确定性统计降级，不生成随机分数。MovieLens XGBoost coarse 与 DCN-V2 fine 都有真实 `candidate` 并完成独立 serving；fine 仍是 hash 特征/标签不完整的工程基线。主应用已用当前源码重建并通过 8/8 黑盒，但这不等于生产发布。
 
 ## 请求与快照时序
 
@@ -16,7 +16,7 @@ POST /api/v1/feed/session
 GET /api/v1/feed?sessionId=...&cursor=...&pageSize=...
   ├─ 校验 session 存在、未被其他用户冒用，并续期
   ├─ 若本 session 尚无结果：
-  │    七路并行召回 → 归一化/加权/去重
+  │    八路并行召回 → 归一化/加权/去重
   │    → 50D 粗排 → Top 500 → 500D 精排
   │    → 六目标融合 → 重排
   │    → Redis List 保存本 session 的稳定结果快照
@@ -31,17 +31,18 @@ POST /api/v1/feed/refresh?sessionId=...
 
 匿名 Session 的 owner 记为 `0`，只能被匿名请求使用；登录用户不能借用匿名或其他用户的 Session。第一页生成的排序结果存入 `feed:session:{sessionId}:results`，后续分页不重新召回，因此分页顺序稳定且不会因每页重排而重复。同一 Java 实例内按 session 条带锁串行化首次构建和刷新，避免并发首屏交错覆盖 Redis List；多实例同时命中同一 session 仍需要后续的分布式协调。
 
-## 七路召回
+## 八路召回
 
 | channel | 当前数据源 | 路内逻辑 | 边界 |
 |---------|------------|----------|------|
 | `hot` | Redis `rec:hot:last_24h` | 按热度倒序 | 依赖行为消费者更新池；最终可见性由重排/Feed DB 检查兜底 |
 | `vector` | pgvector → Redis → 热门/近期 DB | 同模型版本的 user/note 128D cosine；无结果逐级降级 | 自动生成的 note embedding 是稳定 hash 占位；真实 user embedding 需训练管道写入 |
+| `semantic` | pgvector `sem-ngram-v1` 向量 | 用户向量 ANN；无用户向量时用最近一条正反馈笔记作种子做 item-to-item 近邻 | 向量由离线 `build_semantic_index.py` 产出；未跑作业时该路贡献 0 条 |
 | `follow` | PostgreSQL `follow` + `note` | 关注作者近 7 天公开已审核笔记，指数时间衰减 | SQL 直查基线，尚无大规模 fan-out 缓存 |
 | `new_note` | Redis `rec:cold:tier1/2/3` | 三层 ZSet 均以创建时间戳排序，召回时读取统计哈希按时效/CTR 加权 | 是规则冷启动，不是完整流量预算系统 |
 | `tag` | Redis 用户标签兴趣 + `note_tag` | Top 标签匹配近 7 天公开已审核笔记 | 用户兴趣依赖互动事件持续更新 |
-| `itemcf` | Redis 近期行为 + PostgreSQL `user_like` | 通过共同点赞做在线共现排序 | 基线实现；没有离线相似度矩阵、时间衰减和质量评估 |
-| `explore` | Redis tier1 + 笔记统计 | 选择 72 小时内、点击低于阈值的新内容，CTR/时效混排 | 是确定性探索规则，不是 Thompson Sampling |
+| `itemcf` | Redis `rec:itemcf:sim:{noteId}` → PostgreSQL `user_like` | 离线相似表优先，空表或读取失败回退在线共现；多种子取最高分 | 离线表由 `build_itemcf.py` 产出（时间衰减共现 + 余弦归一 + top-K） |
+| `explore` | Redis tier1 + 笔记统计 | 选择 72 小时内、点击低于阈值的新内容，按 `Beta(1+点击, 1+未点击)` 做 Thompson 采样排序 | 后验直接复用笔记统计，没有独立曝光仓库与离线回放 |
 
 `RecallOrchestrator` 对已启用路并行调用，每路都有候选上限和超时；有效分数做 min-max 归一化，再乘运行时权重。合并时按 `noteId` 去重保留最高加权分，最终最多 3,000 条。`RecommendationConfigService` 从 Redis `rec:config` 读取动态权重并做约 5 秒本地缓存，非法文本和 `NaN/Infinity` 会回退默认值。
 
@@ -51,6 +52,7 @@ POST /api/v1/feed/refresh?sessionId=...
 |---------|----------------|---------|----------|
 | hot | 50 | 200 ms | 1.0 |
 | vector | 200 | 500 ms | 1.0 |
+| semantic | 100 | 300 ms | 0.9 |
 | follow | 50 | 200 ms | 0.8 |
 | new_note | 50 | 200 ms | 0.6 |
 | tag | 100 | 200 ms | 0.7 |

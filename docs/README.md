@@ -33,7 +33,7 @@ Moment 的长期目标不是只做一个小红书式网站，也不是堆更多�
 
 | 层 | 当前作用 | 边界 |
 |---|---|---|
-| 推荐核心 | 七路召回、排序、重排、特征契约、训练和 serving | 这是需要持续收敛的默认路径 |
+| 推荐核心 | 八路召回、排序、重排、特征契约、训练和 serving | 这是需要持续收敛的默认路径 |
 | Moment 参考应用 | 用户、笔记、社交、搜索、运营、Web/Admin | 用真实产品链路验证推荐核心，不代表核心只能服务这个 App |
 
 RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现组件，不是项目身份。以后可以增加新模型、`subscription_recall`、SDK 或分布式 runtime，但未启用者不应承担额外复杂度。
@@ -45,7 +45,7 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 | 范围 | 状态 | 当前事实 |
 |---|---|---|
 | TS 后端（NestJS） | 可构建 | `backend/ts-app`：36 个 spec / 192 tests 全部通过，`tsc --noEmit` 0 错误；认证、内容、社交、Feed、推荐、搜索和运营均有实现 |
-| 推荐在线链路 | 可运行基线 | Session → 七路召回 → 50D 粗排 → 500D 精排 → 重排 → 快照分页 |
+| 推荐在线链路 | 可运行基线 | Session → 八路召回 → 50D 粗排 → 500D 精排 → 重排 → 快照分页 |
 | 推荐训练 | 工程基线 | XGBoost、SVD、Two-Tower、DCN-V2 脚本存在；SVD/Two-Tower 已按时间切分且只用明确正反馈拟合 |
 | 模型服务 | 可降级 | FastAPI coarse/fine 契约存在；模型不可用时后端使用确定性 fallback |
 | Web | 可构建 | Next.js production build 通过；真实 cursor 分页已接入，仍有 demo fallback 和真实联调缺口 |
