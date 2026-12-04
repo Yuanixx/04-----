@@ -55,6 +55,37 @@ MODEL_DIR=./models uvicorn serving.app:app --host 0.0.0.0 --port 8000
 - `POST /v1/predict/fine` 精排打分，输入500维特征，返回6个任务的分数
 - `POST /v1/calibrate` 固定系数的演示变换；当前没有拟合校准器，不能当成真实CTR概率
 
+## 端到端训练流水线（Actions）
+
+`.github/workflows/ml-e2e.yml` 是模型训练的权威执行位置，本地不产出任何模型：
+
+1. `pipeline_fixture.py` 生成确定性行为流（兴趣类目、标签重合、时效与类目 CTR 决定点击概率）；
+2. `pit_join.py` 按事件时间回放，构造严格 before-t 的 50 维样本；
+3. `train_xgboost.py` / `train_svd.py` / `train_two_tower.py` / `train_dcnv2.py` 训练四个模型；
+4. 断言四份制品包的 `feature_schema` / `artifact_metadata` / 维度 / 标签顺序 / embedding 形状；
+5. `build_itemcf.py` 产出离线相似表并通过覆盖率门禁；
+6. `monitor_drift.py` 输出 PSI 与标签漂移报告；
+7. `shadow_canary.py` 生成 shadow 评估 evidence（hold 属预期，产物照常上传）；
+8. 构建 CPU Serving 镜像并用 `tests/acceptance/ml-serving/verify_serving.py` 做 coarse/fine 黑盒验收。
+
+合成 fixture 只用于验证链路可执行，`fixture_manifest.json` 中的 `notice` 与
+`data_source=pipeline_fixture` 明确禁止把它当作效果证据。
+
+## 推荐侧离线作业
+
+```bash
+# ItemCF 相似表：时间衰减共现 + 余弦归一 + top-K，可同时发布到 Redis 供在线召回查表
+python scripts/build_itemcf.py --interactions interactions.csv --out itemcf_similarity.json \
+  --top-k 50 --redis-url redis://127.0.0.1:6379/0
+
+# 特征与标签漂移：PSI + 缺失率 + 六目标正例率，fail 时可作为发布门禁
+python scripts/monitor_drift.py --baseline pit_baseline.jsonl --current pit_samples.jsonl \
+  --out drift_report.json --fail-on-drift
+```
+
+后端 `ItemCFRecall` 优先读 `rec:itemcf:sim:{noteId}`，表为空或读取失败时回退
+PostgreSQL 在线共现，因此离线作业未跑或 TTL 过期时召回不会中断。
+
 ## 本地 MLOps 闭环
 
 独立的 MLflow 3.14 + PostgreSQL + MinIO 栈位于
