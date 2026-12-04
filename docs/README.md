@@ -40,7 +40,7 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 
 ## 当前状态
 
-最后更新：**2026-08-20**。
+最后更新：**2026-12-05**。
 
 | 范围 | 状态 | 当前事实 |
 |---|---|---|
@@ -49,7 +49,8 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 | 推荐训练 | 工程基线 | XGBoost、SVD、Two-Tower、DCN-V2 脚本存在；SVD/Two-Tower 已按时间切分且只用明确正反馈拟合；`export_recall_index.py` 把训练产物写成 pgvector 空间 |
 | 模型服务 | 可降级 | FastAPI coarse/fine 契约存在；模型不可用时后端使用确定性 fallback |
 | Web | 可构建 | Next.js production build 通过；真实 cursor 分页已接入，仍有 demo fallback 和真实联调缺口 |
-| Admin | 可构建 | typecheck、11 个 Vitest 和 Vite build 通过；live 浏览器门禁未固化 |
+| Admin | 可构建 | typecheck、11 个 Vitest 和 Vite build 通过；CI `admin-live-smoke` 已固化真实登录 + 看板 + 四个业务页 + 登出的浏览器门禁 |
+| Web 浏览器门禁 | 可构建 | CI `frontend` 在生产构建上跑桌面/移动双矩阵 Playwright（`PW_USE_PRODUCTION=1`），含首页、搜索、详情、发布、SEO 与无障碍回归 |
 | 完整运行态 | 本轮未验证 | Docker Desktop 未启动，因此当前 HEAD 的 Compose、API 黑盒和真实 serving 未重跑 |
 | 生产发布 | 未完成 | 没有可信平台曝光闭环、PIT 样本、champion、容量证据和正式开源许可证 |
 

@@ -78,17 +78,17 @@ def request_json(
 
 
 def wait_for_backend(api_base_url: str, timeout_seconds: float) -> None:
-    """轮询公开列表端点，避免把「服务还没起来」误判成链路错误。
+    """轮询一个公开且无必填参数的端点，避免把「服务还没起来」误判成链路错误。
 
-    刻意不用 /actuator/health：该端点可能把未启动的 Kafka 计入健康状态，
-    而本验收只需要读路径可用（与 CI 中其他联调 job 的探测口径一致）。
+    刻意不用 /actuator/health（可能把未启动的 Kafka 计入健康状态），也不用
+    /api/v1/notes（其 userId 为必填，缺参会稳定返回 400，无法区分“服务已起”与“路由报错”）。
     """
     deadline = time.time() + timeout_seconds
     last_error = ""
     while time.time() < deadline:
         try:
             status, _ = request_json(
-                "GET", api_base_url + "/api/v1/notes?page=0&size=1", timeout=5.0
+                "GET", api_base_url + "/api/v1/search/hot", timeout=5.0
             )
             if status == 200:
                 return
@@ -203,7 +203,8 @@ def seed_database(dsn: str, fixture_dir: Path, smoke_user_id: int) -> dict[str, 
                     """
                     INSERT INTO note (id, user_id, title, content, status, visibility,
                                       category_id, created_at, updated_at)
-                    VALUES (%s, %s, %s, %s, 'APPROVED', 'PUBLIC', %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, 'APPROVED', 'PUBLIC', %s,
+                            COALESCE(%s, NOW()), COALESCE(%s, NOW()))
                     ON CONFLICT (id) DO UPDATE
                         SET title = EXCLUDED.title,
                             content = EXCLUDED.content,

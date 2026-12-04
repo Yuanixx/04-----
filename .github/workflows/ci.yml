@@ -290,9 +290,9 @@ jobs:
         run: |
           node dist/main.js > /tmp/recsys-backend.log 2>&1 &
           for attempt in $(seq 1 60); do
-            status=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8082/api/v1/notes?page=0&size=1" || true)
-            if [ -n "$status" ] && [ "$status" != "000" ]; then
-              echo "backend responded with HTTP $status"
+            status=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8082/api/v1/search/hot" || true)
+            if [ "$status" = "200" ]; then
+              echo "backend is ready"
               exit 0
             fi
             sleep 2
