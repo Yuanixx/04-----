@@ -9,6 +9,11 @@ import { APP_CONFIG, AppConfig } from "../config/app-config";
 import { KafkaPublisher } from "../kafka/kafka-publisher";
 import { MediaController } from "./controller/media.controller";
 import { NoteController } from "./controller/note.controller";
+import {
+  DEFAULT_SENSITIVE_WORDS,
+  SENSITIVE_WORD_MATCHER,
+  SensitiveWordMatcher,
+} from "../moderation/sensitive-word";
 import { NoteImageRepository } from "./repository/note-image.repository";
 import { NoteTagRepository } from "./repository/note-tag.repository";
 import { NoteRepository } from "./repository/note.repository";
@@ -29,6 +34,16 @@ import { STORAGE_SERVICE, StorageService } from "./storage/storage.service";
     NoteImageRepository,
     NoteTagRepository,
     KafkaPublisher,
+    {
+      // 敏感词匹配器：内置基础词表 + 环境变量追加表，装配期一次性构建 Trie。
+      provide: SENSITIVE_WORD_MATCHER,
+      inject: [APP_CONFIG],
+      useFactory: (config: AppConfig) =>
+        new SensitiveWordMatcher([
+          ...DEFAULT_SENSITIVE_WORDS,
+          ...config.moderation.sensitiveWords,
+        ]),
+    },
     {
       // 本地盘实现总是实例化：storage.type 非 minio 时它是默认媒体存储，也便于单独测试。
       provide: LocalFileSystemStorageService,

@@ -99,6 +99,8 @@ export interface AppConfig {
     refreshExpirationMs: number;
   };
   recall: { channels: Record<RecallChannelId, RecallChannelConfig> };
+  /** 内容安全：敏感词追加表，内置基础词表在 moderation 模块，环境变量只能追加不能删除。 */
+  moderation: { sensitiveWords: string[] };
 }
 
 /** 各召回通道默认参数：超时取 P99 内存查询量级，权重决定粗排融合时的通道话语权。 */
@@ -279,6 +281,13 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     },
     // 浅拷贝一份默认通道参数，避免运行期修改污染模块级常量。
     recall: { channels: { ...DEFAULT_RECALL_CHANNELS } },
+    moderation: {
+      // 逗号（中英文）或空白分隔；逐项去空白并丢弃空段，容忍尾分隔符。
+      sensitiveWords: (env.APP_MODERATION_SENSITIVE_WORDS ?? "")
+        .split(/[,，\s]+/)
+        .map((word) => word.trim())
+        .filter((word) => word.length > 0),
+    },
   };
 }
 

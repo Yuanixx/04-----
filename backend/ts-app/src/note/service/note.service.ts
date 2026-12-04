@@ -3,7 +3,7 @@
  * @brief 笔记领域服务：发布、编辑、可见性门禁读取与状态流转。
  * @description getVisibleNote 对 PRIVATE/PENDING 返回 NOT_FOUND 而非 403（隐藏存在性防枚举），作者本人放行；看他人主页强制走 APPROVED+PUBLIC SQL 过滤。详情投影聚合标签与 UPLOADED 图片；状态变更经事务维护 updated_at。
  */
-import { Inject, Injectable } from "@nestjs/common";
+import { Inject, Injectable, Optional } from "@nestjs/common";
 import type { Insertable, Kysely } from "kysely";
 import type { Note as NoteTable } from "../../db/db.types";
 import { DB, Db } from "../../db/kysely";
@@ -19,6 +19,10 @@ import type { NoteDetailResponse } from "../dto/note-detail-response";
 import { NoteImageRepository } from "../repository/note-image.repository";
 import { NoteRepository } from "../repository/note.repository";
 import { NoteTagRepository } from "../repository/note-tag.repository";
+import {
+  SENSITIVE_WORD_MATCHER,
+  type SensitiveWordScanner,
+} from "../../moderation/sensitive-word";
 
 const DEFAULT_VISIBILITY = "PUBLIC";
 const DEFAULT_STATUS = "PENDING";
@@ -52,6 +56,10 @@ export class NoteService {
     private readonly noteTagRepository: NoteTagRepository,
     @Inject(DB) private readonly db: Db,
     private readonly kafkaPublisher: KafkaPublisher,
+    // 敏感词扫描器：NoteModule 装配提供；单元测试可省略，省略时跳过内容安全前置拦截。
+    @Optional()
+    @Inject(SENSITIVE_WORD_MATCHER)
+    private readonly sensitiveWords?: SensitiveWordScanner,
   ) {}
 
   /**
@@ -162,6 +170,8 @@ export class NoteService {
     imageMaps: Array<Record<string, string>> | null,
   ): Promise<NoteRow> {
     this.validateCreate(title, content, tags, imageMaps, visibility);
+    // 内容安全前置拦截：命中敏感词直接拒绝，违规内容不进入库表与审核队列。
+    this.rejectSensitiveContent(title, content, tags);
     const now = new Date();
     const note: Insertable<NoteTable> = {
       user_id: userId,
@@ -318,6 +328,24 @@ export class NoteService {
       throw BusinessException.badRequest("Unsupported status: " + s);
     }
     return n;
+  }
+
+  /**
+   * 发布前敏感词校验：只检查标题、正文与标签，命中即拒绝。
+   * 不回显命中词，避免把词表当作反馈通道泄露给提交方。
+   *
+   * @throws BusinessException 命中任一敏感词时抛出 400
+   */
+  private rejectSensitiveContent(
+    title: string,
+    content: string | null,
+    tags: Array<string | null> | null,
+  ): void {
+    if (this.sensitiveWords == null) return;
+    const hits = this.sensitiveWords.scan(title, content, ...(tags ?? []));
+    if (hits.length > 0) {
+      throw BusinessException.badRequest("内容包含敏感词，发布已被拦截");
+    }
   }
 
   /** 在当前数据库事务中插入审核任务；失败会使笔记、图片和标签一并回滚。 */
