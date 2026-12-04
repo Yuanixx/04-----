@@ -202,7 +202,8 @@ class TestGates:
 
     def test_coverage_gate_rejects_low_coverage(self):
         """低于门禁抛错，阻止写入污染索引。"""
-        enforce_coverage(0.9, 0.95)
+        enforce_coverage(0.96, 0.95)
+        enforce_coverage(0.95, 0.95)
         with pytest.raises(ValueError, match="覆盖率"):
             enforce_coverage(0.5, 0.95)
 

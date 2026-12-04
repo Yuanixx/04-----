@@ -540,7 +540,11 @@ def analyze_experiment(
     if not stats:
         raise ValueError(f"实验 {experiment} 没有可用曝光")
 
-    baseline_variant = baseline or max(stats, key=lambda item: (item.exposures, item.variant)).variant
+    # 未显式指定对照组时取曝光量最大的变体；曝光量并列时按变体名升序取第一个，
+    # 保证同一份数据每次选出的对照组相同（不依赖输入行顺序）。
+    baseline_variant = baseline or sorted(
+        stats, key=lambda item: (-item.exposures, item.variant)
+    )[0].variant
     known = {item.variant for item in stats}
     if baseline_variant not in known:
         raise ValueError(
