@@ -77,9 +77,9 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 
 进度（1–4 见 run [47433741887](https://github.com/Yuanixx/04-----/actions/runs/47433741887)，5 见 run [47436199623](https://github.com/Yuanixx/04-----/actions/runs/47436199623)，6 见 run [47437204893](https://github.com/Yuanixx/04-----/actions/runs/47437204893)，均全绿）：
 
-1. ✅ **曝光契约**：`POST /api/v1/feed/exposure`（必须登录，≤50 条/批）。事件含 `eventId`、`noteId`、`sessionId`、`position`，可选 `dwellMs`/`visibleRatio`；实验、桶位与策略号由服务端在落库时补齐，不信任客户端自报。策略号格式 `<召回空间 model@version>|<排序策略>`（如 `two-tower-v1@1|coarse-v1+fine-v2`），随 `GET /feed` 返回并落到 `feed_exposure.policy_version`。
+1. ✅ **曝光契约**：`POST /api/v1/feed/exposure`（必须登录，≤50 条/批）。事件含 `eventId`、`noteId`、`sessionId`、`position`，可选 `dwellMs`/`visibleRatio`；实验、桶位与策略号由服务端在落库时补齐，不信任客户端自报。策略号格式 `<召回空间 model@version>|<排序策略>`（如 `two-tower-v1@1|coarse-v1+fine-v2`），随 `GET /feed` 返回并落到 `feed_exposure.policy_version`；run [47438627758](https://github.com/Yuanixx/04-----/actions/runs/47438627758) 在真实 PG 上断言 PAGE/CLIENT 逐行一致且他人会话 rejected=2。
 2. ✅ **幂等事实落库**：`(user_id, event_id)` 唯一索引 + `ON CONFLICT DO NOTHING`；`source` 区分 `PAGE`（返回即候选）与 `CLIENT`（可视确认），训练只读 CLIENT。
-3. ✅ **行为归因**：`backend/scripts/export_training_events.py` 按「不晚于互动且最近一次 CLIENT 曝光、窗口 ≤86400s」归因；没有曝光前置的互动按类型丢弃并计数，不进入正样本。
+3. ✅ **行为归因**：`POST /api/v1/behavior/events`（必须登录，≤50 条/批）承接客户端直报的 click/dwell/share，按 `(user_id, event_id)` 幂等写入 `behavior_event` 并复核笔记可见性；like/collect/comment 继续走领域端点，由服务端在事务后产出。`backend/scripts/export_training_events.py` 按「不晚于互动且最近一次 CLIENT 曝光、窗口 ≤86400s」归因；没有曝光前置的互动按类型丢弃并计数，不进入正样本。
 4. ✅ **PIT 训练样本**：`events.jsonl`/`notes.jsonl`/`manifest.json` 逐字节确定，接 `pit_join.py` 生成只用曝光前特征的样本；CI 断言同时存在 view 负样本与归因正标签。
 5. ✅ **锁定模型制品**：`bundle_manifest.json` 记录逐文件 sha256、特征契约、数据指纹与 `bundle_sha256`；serving 启动重算，`REQUIRE_BUNDLE_MANIFEST=true` 时缺清单或任何不一致都拒绝加载，`/health` 暴露指纹供对账。run [47436199623](https://github.com/Yuanixx/04-----/actions/runs/47436199623) 验证了锁定、校验、篡改必失败与强校验启动。
 6. ✅ **完成发布门禁**：`promotion_gate.py`/`promote_model.py` 强制 shadow → canary → champion 逐级晋级，前置记录阶段与 `bundle_sha256` 必须一致；证据要求 `decision=promote`、五道门禁全过、样本量达标，`promote` 与门禁失败并存判为自相矛盾；审批人与工单必填，只有 `champion --apply` 才写 MLflow 证据标签并移动 alias。run [47437204893](https://github.com/Yuanixx/04-----/actions/runs/47437204893) 断言「未经证明的证据拿不到晋级记录、门禁冲突被拒、全通过可晋级」。真实线上 canary 分流与自动回滚仍未实现（属 V1 缺口）。

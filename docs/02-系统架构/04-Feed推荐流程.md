@@ -137,6 +137,8 @@ score = ctr^0.20
 
 CLIENT 行由前端 `useExposureReporter` 生成：IntersectionObserver 观测瀑布流卡片，`eventId = ${sessionId}:${noteId}` 固定不变，2s 一批上报；服务端按 `(user_id, event_id)` 唯一索引做 `ON CONFLICT DO NOTHING`，返回 `{accepted, duplicate, rejected}`。拒绝来源有四类：字段非法、批内重复、笔记不再是 `APPROVED+PUBLIC`（避免下架内容继续产生负样本）、会话属于其他用户或单批会话数异常（避免把曝光挂到别人的会话上）。
 
+点击/停留/分享走独立端点 `POST /api/v1/behavior/events`（同样必须登录、`(user_id, event_id)` 幂等），写入 `behavior_event` 的 `click`/`dwell`/`share` 行；`eventId = ${sessionId}:${noteId}:${type}`。点击是强证据：前端先补一条 `visibleRatio=1` 的曝光再上报点击，保证点击标签始终有前置曝光；离开视口或页面隐藏时按可视起始时间结算停留，不足 1s 不产生停留事实。曝光队列串行先于行为队列发送，服务端收到点击时曝光行已经落库，归因不依赖时钟容差。like/collect/comment 仍由领域端点 + Kafka 投影产出，客户端不能直报互动。
+
 这条设计修掉的是「返回页面即曝光」的污染：首屏之外的卡片从未进入视口却会被计为曝光，据其生成的未点击负样本会把用户真正喜欢的内容标成负例。PAGE 行保留下来只服务 A/B 分桶完整性（SRM）与位置偏差基数。
 
 ### 策略号：policy_version

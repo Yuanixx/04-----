@@ -200,6 +200,7 @@ def test_manifest_counts_match_events() -> None:
     manifest = build_manifest(
         attribution_window_seconds=86_400,
         exposure_count=2,
+        exposures_by_policy={"two-tower-v1@1|coarse-v1+fine-v2": 2},
         interaction_stats={
             "total": 2,
             "attributed": 1,
@@ -216,6 +217,11 @@ def test_manifest_counts_match_events() -> None:
     assert manifest["schema"] == "training-events-v1"
     assert manifest["events"] == manifest["exposures"] + manifest["interactions"]["attributed"]
     assert manifest["interactions"]["attribution_rate"] == 0.5
+    # 策略分布必须落进清单且能按 key 求和到曝光总数，供离线按策略对账。
+    assert manifest["exposures_by_policy"] == {
+        "two-tower-v1@1|coarse-v1+fine-v2": 2
+    }
+    assert sum(manifest["exposures_by_policy"].values()) == manifest["exposures"]
     assert "generated_at" not in manifest
     # ensure_ascii=False 下的序列化必须可往返，供下游直接解析。
     assert json.loads(json.dumps(manifest, ensure_ascii=False)) == manifest

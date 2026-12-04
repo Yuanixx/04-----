@@ -9,7 +9,8 @@
 3. 同一批 ``eventId`` 原样重发，返回 accepted=0 / duplicate=2，库内行数不增加；
 4. 不可见笔记（不存在的 noteId）被拒，不落库；他人会话的上报同样被拒；
 5. 未登录上报返回 401，空批返回 400；
-6. 写入一条曝光后的点赞事实，供 ``backend/scripts/export_training_events.py`` 归因。
+6. 上报 click/dwell/share 三类客户端行为，重发全计 duplicate，非法停留与不可见笔记被拒；
+7. 写入一条曝光后的点赞事实，供 ``backend/scripts/export_training_events.py`` 归因。
 
 为什么不用单元测试替代：单测只能证明 SQL 拼接与分支，证明不了
 「唯一索引确实存在、ON CONFLICT 真的吞掉重放、PAGE 与 CLIENT 真的分列」。
@@ -263,6 +264,35 @@ def report(api_base_url: str, token: str | None, events: list[dict[str, Any]]) -
     )
 
 
+def fetch_behavior_rows(dsn: str, user_id: int, event_ids: Sequence[str]) -> list[tuple]:
+    """取客户端行为事实行，断言类型、停留秒数与来源会话列。"""
+    connection = connect(dsn)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT event_id, event_type, scene, request_id, watch_time, dwell_time "
+                "FROM behavior_event "
+                "WHERE user_id = %s AND event_id = ANY(%s) "
+                "ORDER BY event_id",
+                (user_id, list(event_ids)),
+            )
+            return list(cursor.fetchall())
+    finally:
+        connection.close()
+
+
+def report_behavior(
+    api_base_url: str, token: str | None, events: Sequence[dict[str, Any]]
+) -> tuple[int, Any]:
+    """调用客户端行为上报端点（必须登录）。"""
+    return request_json(
+        "POST",
+        api_base_url + "/api/v1/behavior/events",
+        payload={"events": list(events)},
+        token=token,
+    )
+
+
 def assert_report_result(status: int, body: Any, expected: dict[str, int], label: str) -> None:
     """核对单次上报的计数三元组；失败时把原始响应带进断言信息。"""
     if status != 201 and status != 200:
@@ -345,6 +375,104 @@ def verify(api_base_url: str, dsn: str, email: str, password: str, page_size: in
                 f"PAGE 行策略号应为 {policy_version!r}，实际 {page_policy!r}"
             )
 
+    # ── 客户端行为事实：补齐点击/停留/分享三类没有 Kafka 生产者的标签 ──
+    behavior_events = [
+        {
+            "eventId": f"{session_id}:{target[0]}:click",
+            "noteId": target[0],
+            "type": "click",
+            "sessionId": session_id,
+        },
+        {
+            "eventId": f"{session_id}:{target[1]}:dwell",
+            "noteId": target[1],
+            "type": "dwell",
+            "sessionId": session_id,
+            "dwellMs": 6_000,
+        },
+        {
+            "eventId": f"{session_id}:{target[0]}:share",
+            "noteId": target[0],
+            "type": "share",
+            "sessionId": session_id,
+        },
+    ]
+    status, body = report_behavior(api_base_url, token, behavior_events)
+    assert_report_result(
+        status, body, {"accepted": 3, "duplicate": 0, "rejected": 0}, "行为首次上报"
+    )
+
+    status, body = report_behavior(api_base_url, token, behavior_events)
+    assert_report_result(
+        status, body, {"accepted": 0, "duplicate": 3, "rejected": 0}, "行为重复上报"
+    )
+
+    behavior_rows = fetch_behavior_rows(
+        dsn, user_id, [event["eventId"] for event in behavior_events]
+    )
+    if len(behavior_rows) != 3:
+        raise AssertionError(f"行为事实应为 3 行，实际 {len(behavior_rows)}: {behavior_rows}")
+    by_type = {str(row[1]): row for row in behavior_rows}
+    if set(by_type) != {"click", "dwell", "share"}:
+        raise AssertionError(f"行为类型不完整: {sorted(by_type)}")
+    for event_id, _event_type, scene, request_id, watch_time, dwell_time in behavior_rows:
+        if str(scene) != "FEED":
+            raise AssertionError(f"event_id={event_id} 的 scene 应为 FEED，实际 {scene}")
+        if str(request_id) != session_id:
+            raise AssertionError(f"event_id={event_id} 的 request_id 应为会话 ID")
+    dwell_row = by_type["dwell"]
+    if int(dwell_row[5]) != 6 or int(dwell_row[4]) != 6:
+        raise AssertionError(f"dwell 秒数应为 6，实际 {dwell_row[4]}/{dwell_row[5]}")
+
+    # 停留量纲/缺失必须被拒，不能把亚秒噪声或空值写成停留正样本。
+    status, body = report_behavior(
+        api_base_url,
+        token,
+        [
+            {
+                "eventId": f"{session_id}:{target[0]}:nodwell",
+                "noteId": target[0],
+                "type": "dwell",
+                "sessionId": session_id,
+            },
+            {
+                "eventId": f"{session_id}:{target[1]}:subsecond",
+                "noteId": target[1],
+                "type": "dwell",
+                "sessionId": session_id,
+                "dwellMs": 999,
+            },
+        ],
+    )
+    assert_report_result(
+        status, body, {"accepted": 0, "duplicate": 0, "rejected": 2}, "非法停留"
+    )
+
+    # 不可见笔记的点击不得落库。
+    status, body = report_behavior(
+        api_base_url,
+        token,
+        [
+            {
+                "eventId": f"{session_id}:{MISSING_NOTE_ID}:click",
+                "noteId": MISSING_NOTE_ID,
+                "type": "click",
+                "sessionId": session_id,
+            }
+        ],
+    )
+    assert_report_result(
+        status, body, {"accepted": 0, "duplicate": 0, "rejected": 1}, "不可见笔记行为"
+    )
+
+    # 鉴权与契约边界：匿名 401，空批 400。
+    status, body = report_behavior(api_base_url, None, behavior_events)
+    if status != 401:
+        raise AssertionError(f"匿名行为上报应返回 401，实际 HTTP {status} {body}")
+    status, body = report_behavior(api_base_url, token, [])
+    if status != 400:
+        raise AssertionError(f"空批行为上报应返回 400，实际 HTTP {status} {body}")
+
     # 不可见笔记（不存在）必须被拒，且不产生行。
     missing_event = {
         "eventId": f"{session_id}:{MISSING_NOTE_ID}",
@@ -387,6 +515,9 @@ def verify(api_base_url: str, dsn: str, email: str, password: str, page_size: in
         "clientRows": len(rows),
         "pageRows": page_rows,
         "idempotentReplay": "accepted=0,duplicate=2",
+        "behaviorRows": len(behavior_rows),
+        "behaviorTargets": sorted(by_type),
+        "behaviorIdempotentReplay": "accepted=0,duplicate=3",
         "foreignSessionRejected": 2,
         "attributionSeed": {"noteId": target[0], "eventType": "like"},
     }

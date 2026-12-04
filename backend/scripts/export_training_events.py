@@ -270,6 +270,7 @@ def build_manifest(
     *,
     attribution_window_seconds: int,
     exposure_count: int,
+    exposures_by_policy: Mapping[str, int],
     interaction_stats: Mapping[str, Any],
     events_count: int,
     notes_count: int,
@@ -283,6 +284,9 @@ def build_manifest(
         "schema": SCHEMA_VERSION,
         "attribution_window_seconds": attribution_window_seconds,
         "exposures": exposure_count,
+        # 按策略号分桶的曝光数：离线按策略对比 A/B 时先看这份分布，
+        # 空串表示会话已过期或历史行，不能参与策略对比。
+        "exposures_by_policy": dict(sorted(exposures_by_policy.items())),
         "interactions": {
             "total": total,
             "attributed": attributed,
@@ -473,12 +477,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         interactions, exposures, args.attribution_window_seconds * 1000
     )
     events = build_training_events(exposures, attributed)
+    exposures_by_policy: dict[str, int] = {}
+    for exposure_row in exposures:
+        policy = str(exposure_row.get("policy_version") or "")
+        exposures_by_policy[policy] = exposures_by_policy.get(policy, 0) + 1
     out_dir = Path(args.out_dir)
     events_sha = write_jsonl(events, out_dir / "events.jsonl")
     notes_sha = write_jsonl(notes, out_dir / "notes.jsonl")
     manifest = build_manifest(
         attribution_window_seconds=args.attribution_window_seconds,
         exposure_count=len(exposures),
+        exposures_by_policy=exposures_by_policy,
         interaction_stats=stats,
         events_count=len(events),
         notes_count=len(notes),
@@ -497,6 +506,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "events": len(events),
                 "attributed": stats["attributed"],
                 "dropped": stats["dropped"],
+                "policies": sorted(exposures_by_policy),
                 "out_dir": str(out_dir),
             },
             ensure_ascii=False,

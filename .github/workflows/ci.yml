@@ -375,9 +375,37 @@ jobs:
           assert samples, "PIT 样本为空：曝光或互动没有进入导出"
           views = [s for s in samples if s["meta"]["event_type"] == "view"]
           assert views, "缺少 view 观测负样本：曝光没有转成事件"
+          events = [
+              json.loads(line)
+              for line in pathlib.Path(".ci/evidence/training-events/events.jsonl")
+              .read_text(encoding="utf-8")
+              .splitlines()
+              if line.strip()
+          ]
+          view_events = [e for e in events if e["event_type"] == "view"]
+          policies = {e["meta"].get("policy_version", "") for e in view_events}
+          assert policies and all(policies), "view 事件缺少 policy_version：曝光策略号没有进训练数据"
+          assert len(policies) == 1, f"同一会话不应出现多个策略号: {sorted(policies)}"
+          policy = next(iter(policies))
+          assert policy.count("|") == 1 and len(policy) <= 64, f"策略号格式非法: {policy!r}"
+          manifest = json.loads(
+              pathlib.Path(".ci/evidence/training-events/manifest.json").read_text(encoding="utf-8")
+          )
+          assert manifest["exposures_by_policy"] == {policy: len(view_events)}, (
+              "manifest 的策略分布与 view 事件不一致"
+          )
           positives = [s for s in samples if any(s["labels"].values())]
           assert positives, "没有任何正标签：归因链路没有把互动接到曝光上"
-          print(json.dumps({"samples": len(samples), "views": len(views), "positives": len(positives)}))
+          label_keys = sorted({k for s in positives for k, v in s["labels"].items() if v})
+          missing = {"ctr", "dwell", "share", "like"} - set(label_keys)
+          assert not missing, f"六目标标签缺失: {sorted(missing)}，实际 {label_keys}"
+          print(json.dumps({
+              "samples": len(samples),
+              "views": len(views),
+              "positives": len(positives),
+              "labels": label_keys,
+              "policyVersion": policy,
+          }))
           PY
       - name: Upload recall evidence
         if: always()

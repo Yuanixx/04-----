@@ -233,7 +233,8 @@ CREATE TABLE IF NOT EXISTS behavior_event (
     watch_time    INT DEFAULT 0,
     dwell_time    INT DEFAULT 0,
     device_id     VARCHAR(64),
-    timestamp     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    timestamp     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    event_id      VARCHAR(64)
 );
 CREATE INDEX IF NOT EXISTS idx_behavior_user ON behavior_event(user_id);
 CREATE INDEX IF NOT EXISTS idx_behavior_note ON behavior_event(note_id);
@@ -242,6 +243,9 @@ CREATE INDEX IF NOT EXISTS idx_behavior_time ON behavior_event(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_behavior_scene ON behavior_event(scene);
 CREATE INDEX IF NOT EXISTS idx_behavior_user_time ON behavior_event(user_id, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_behavior_note_type_time ON behavior_event(note_id, event_type, timestamp DESC);
+-- 客户端行为幂等键：NULL 互不相等，Kafka 投影行与历史行不受约束影响。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_behavior_event_user_event ON behavior_event(user_id, event_id);
+CREATE INDEX IF NOT EXISTS idx_behavior_event_client_time ON behavior_event(event_type, timestamp) WHERE event_id IS NOT NULL;
 
 -- 搜索查询日志表
 CREATE TABLE IF NOT EXISTS search_query (
