@@ -10,6 +10,7 @@ import { dbProvider } from "../db/kysely";
 import { kafkaProvider } from "../kafka/kafka.provider";
 import { redisProvider } from "../redis/redis.provider";
 import { elasticsearchClientProvider } from "./config/elasticsearch-client";
+import { SearchIndexInitializer } from "./config/search-index-initializer";
 import { SearchController } from "./controller/search.controller";
 import { searchDlqSenderProvider } from "./event/search-dlq-sender";
 import { SearchIndexConsumer } from "./event/search-index.consumer";
@@ -40,6 +41,8 @@ import { SearchService } from "./service/search.service";
     dbProvider,
     // 可空 ES 客户端：enabled=false 时注入 null，是整条降级链路的开关。
     elasticsearchClientProvider,
+    // 启动期幂等创建 notes 索引的显式 mapping（term 过滤依赖 keyword 字段）。
+    SearchIndexInitializer,
     // 领域层：ES 文档仓储、数据库降级实现、ES 优先搜索服务。
     NoteSearchRepository,
     DatabaseSearchService,

@@ -157,6 +157,88 @@ jobs:
         if: always()
         run: docker compose -f infra/mlops/docker-compose.ci.yml -p recsys-mlops-ci down -v --remove-orphans
 
+  search-es:
+    # 搜索全栈联调：真实 PostgreSQL + pgvector、Redis 与 Elasticsearch 8.12，
+    # 迁移后以 APP_ELASTICSEARCH_ENABLED=true 启动后端，跑 HTTP 黑盒验收脚本。
+    # Kafka 不启动：索引消费在 broker 缺失时按 [ALERT] 降级重连，不阻断读路径；
+    # 消费→索引链路由 backend-ts 的 handler 单测覆盖（见 verify_es.py 文件头说明）。
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://127.0.0.1:5432/recsys
+      SPRING_DATASOURCE_USERNAME: recsys
+      SPRING_DATASOURCE_PASSWORD: recsys123
+      SPRING_DATA_REDIS_HOST: 127.0.0.1
+      SPRING_DATA_REDIS_PORT: "6379"
+      APP_ELASTICSEARCH_ENABLED: "true"
+      SPRING_ELASTICSEARCH_URIS: http://127.0.0.1:9200
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:9092
+      TS_APP_PORT: "8082"
+      JWT_ACCESS_SECRET: ci-search-es-access-secret-0123456789
+      JWT_REFRESH_SECRET: ci-search-es-refresh-secret-9876543210
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL, Redis and Elasticsearch
+        run: >-
+          docker compose -f infra/docker/docker-compose.yml -p recsys-search-ci
+          up -d --wait postgres redis elasticsearch
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: backend/ts-app/package-lock.json
+      - name: Install locked dependencies
+        working-directory: backend/ts-app
+        run: npm ci
+      - name: Apply database migrations
+        working-directory: backend/ts-app
+        run: npm run migrate
+      - name: Start backend with Elasticsearch enabled
+        working-directory: backend/ts-app
+        run: |
+          npx tsx src/main.ts > /tmp/recsys-backend.log 2>&1 &
+          for attempt in $(seq 1 60); do
+            status=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8082/api/v1/search?q=boot" || true)
+            if [ -n "$status" ] && [ "$status" != "000" ]; then
+              echo "backend responded with HTTP $status"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "backend did not become reachable"
+          cat /tmp/recsys-backend.log
+          exit 1
+      - name: Assert notes index mapping is explicit
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          with urllib.request.urlopen("http://127.0.0.1:9200/notes/_mapping", timeout=10) as resp:
+              payload = json.load(resp)
+          properties = next(iter(payload.values()))["mappings"]["properties"]
+          for field in ("status", "visibility", "tags", "authorName"):
+              assert properties[field]["type"] == "keyword", (field, properties[field])
+          for field in ("title", "content"):
+              assert properties[field]["type"] == "text", (field, properties[field])
+          print("notes index mapping ok")
+          PY
+      - name: Run Elasticsearch search acceptance
+        run: >-
+          python3 tests/acceptance/search-es/verify_es.py
+          --api-base-url http://127.0.0.1:8082
+          --es-url http://127.0.0.1:9200 --timeout 90
+      - name: Backend and Elasticsearch logs
+        if: failure()
+        run: |
+          tail -n 200 /tmp/recsys-backend.log || true
+          docker compose -f infra/docker/docker-compose.yml -p recsys-search-ci logs elasticsearch || true
+      - name: Remove search test stack
+        if: always()
+        run: >-
+          docker compose -f infra/docker/docker-compose.yml -p recsys-search-ci
+          down -v --remove-orphans
+
   frontend:
     runs-on: ubuntu-latest
     env:
