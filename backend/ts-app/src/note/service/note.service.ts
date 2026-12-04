@@ -23,6 +23,7 @@ import {
   SENSITIVE_WORD_MATCHER,
   type SensitiveWordScanner,
 } from "../../moderation/sensitive-word";
+import { AiAuditService } from "../../moderation/ai-audit/ai-audit.service";
 
 const DEFAULT_VISIBILITY = "PUBLIC";
 const DEFAULT_STATUS = "PENDING";
@@ -60,6 +61,9 @@ export class NoteService {
     @Optional()
     @Inject(SENSITIVE_WORD_MATCHER)
     private readonly sensitiveWords?: SensitiveWordScanner,
+    // AI 审核：未装配或未启用时完全不影响发布语义；失败也不会阻断发布。
+    @Optional()
+    private readonly aiAudit?: AiAuditService,
   ) {}
 
   /**
@@ -239,9 +243,53 @@ export class NoteService {
       await this.createAuditTask(saved.id, trx);
       return saved;
     });
-    await this.publishNoteCreated(saved);
-    await this.publishStatusChanged(saved);
-    return saved;
+    // AI 审核在事务提交后执行：写风险分/结论，必要时按配置自动分流。
+    // 返回的笔记可能是自动裁决后的新状态，事件必须以最新状态发出。
+    const ratified = await this.applyAiAudit(
+      saved,
+      title,
+      content,
+      tags,
+      imageMaps,
+    );
+    await this.publishNoteCreated(ratified);
+    await this.publishStatusChanged(ratified);
+    return ratified;
+  }
+
+  /**
+   * 触发 AI 审核并返回可能被自动裁决更新的笔记。
+   *
+   * <p>未装配 AI 审核、未启用、提供者无法判定或任何异常时原样返回传入笔记，
+   * 因此本方法对既有发布链路是零影响的旁路增强。
+   */
+  private async applyAiAudit(
+    note: NoteRow,
+    title: string,
+    content: string | null,
+    tags: Array<string | null> | null,
+    imageMaps: Array<Record<string, string>> | null,
+  ): Promise<NoteRow> {
+    if (this.aiAudit == null) return note;
+    try {
+      const verdict = await this.aiAudit.reviewNote({
+        noteId: note.id,
+        title: note.title ?? title,
+        content: note.content ?? content ?? "",
+        tags: (tags ?? [])
+          .map((tag) => this.sanitizeText(tag, MAX_TAG_LENGTH))
+          .filter((tag) => tag.length > 0),
+        imageCount: (imageMaps ?? []).filter(
+          (image) => (image["url"] ?? "").length > 0,
+        ).length,
+      });
+      if (verdict == null) return note;
+      // 自动分流会改状态，重新读取一次保证事件与返回体都反映最新审核结果。
+      return (await this.noteRepository.findById(note.id)) ?? note;
+    } catch (err) {
+      console.warn("[ai-audit] create-note review skipped: " + String(err));
+      return note;
+    }
   }
 
   /**

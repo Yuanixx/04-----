@@ -100,7 +100,21 @@ export interface AppConfig {
   };
   recall: { channels: Record<RecallChannelId, RecallChannelConfig> };
   /** 内容安全：敏感词追加表，内置基础词表在 moderation 模块，环境变量只能追加不能删除。 */
-  moderation: { sensitiveWords: string[] };
+  moderation: {
+    sensitiveWords: string[];
+    /**
+     * AI 审核：默认关闭，关闭时发布链路完全不调用审核提供者。
+     * 开启后只写 audit_task.risk_score/ai_result；自动通过/拒绝还需显式打开 autoApprove/autoReject。
+     */
+    aiAudit: {
+      enabled: boolean;
+      provider: string;
+      autoRejectThreshold: number;
+      autoApproveThreshold: number;
+      autoReject: boolean;
+      autoApprove: boolean;
+    };
+  };
 }
 
 /** 各召回通道默认参数：超时取 P99 内存查询量级，权重决定粗排融合时的通道话语权。 */
@@ -161,6 +175,24 @@ function envPort(
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
     console.warn(
       `[config] invalid ${name}="${raw}", falling back to ${fallback}`,
+    );
+    return fallback;
+  }
+  return parsed;
+}
+
+/**
+ * 解析 [0,1] 区间阈值：缺失、非有限数或越界时回退默认值并告警，
+ * 避免非法阈值让自动分流把整批内容判成同一结果。
+ */
+function parseUnitInterval(raw: string | undefined, fallback: number): number {
+  if (raw == null || raw.trim() === "") {
+    return fallback;
+  }
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+    console.warn(
+      `[config] invalid unit interval "${raw}", falling back to ${fallback}`,
     );
     return fallback;
   }
@@ -287,6 +319,22 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         .split(/[,，\s]+/)
         .map((word) => word.trim())
         .filter((word) => word.length > 0),
+      aiAudit: {
+        // 默认关闭：不改变现有发布语义，需要显式开启才会写风险分与 AI 结论。
+        enabled: env.APP_AI_AUDIT_ENABLED === "true",
+        provider: (env.APP_AI_AUDIT_PROVIDER ?? "heuristic").trim(),
+        autoRejectThreshold: parseUnitInterval(
+          env.APP_AI_AUDIT_REJECT_THRESHOLD,
+          0.8,
+        ),
+        autoApproveThreshold: parseUnitInterval(
+          env.APP_AI_AUDIT_APPROVE_THRESHOLD,
+          0.2,
+        ),
+        // 自动分流默认关闭：只记录建议，最终裁决仍由人工审核完成。
+        autoReject: env.APP_AI_AUDIT_AUTO_REJECT === "true",
+        autoApprove: env.APP_AI_AUDIT_AUTO_APPROVE === "true",
+      },
     },
   };
 }

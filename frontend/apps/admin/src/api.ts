@@ -56,6 +56,18 @@ export interface DashboardMetrics {
   newUsers: number;
   newNotes: number;
   timestamp: number;
+  /** 近 24 小时真实曝光行数（来自 feed_exposure 事实表）。 */
+  exposure24h?: number;
+  /** 近 24 小时点击行数（来自 behavior_event）。 */
+  click24h?: number;
+  /** 近 24 小时点击率（0-1 小数，展示时乘 100）。 */
+  ctr24h?: number;
+  /** 近 24 小时曝光覆盖的去重用户数。 */
+  exposedUsers24h?: number;
+  /** 近 24 小时各实验桶曝光量，用于确认分桶是否均衡。 */
+  experiments?: Array<{ experiment: string; bucket: string; exposures: number }>;
+  /** AI 审核判定为高风险且仍在待审队列的任务数。 */
+  highRiskPending?: number;
 }
 
 /** 内容审核队列的汇总统计。 */

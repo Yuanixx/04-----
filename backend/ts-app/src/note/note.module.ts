@@ -13,7 +13,11 @@ import {
   DEFAULT_SENSITIVE_WORDS,
   SENSITIVE_WORD_MATCHER,
   SensitiveWordMatcher,
+  type SensitiveWordScanner,
 } from "../moderation/sensitive-word";
+import { AI_AUDIT_PROVIDER } from "../moderation/ai-audit/ai-audit.types";
+import { AiAuditService } from "../moderation/ai-audit/ai-audit.service";
+import { HeuristicAiAuditProvider } from "../moderation/ai-audit/heuristic-ai-audit.provider";
 import { NoteImageRepository } from "./repository/note-image.repository";
 import { NoteTagRepository } from "./repository/note-tag.repository";
 import { NoteRepository } from "./repository/note.repository";
@@ -43,6 +47,21 @@ import { STORAGE_SERVICE, StorageService } from "./storage/storage.service";
           ...DEFAULT_SENSITIVE_WORDS,
           ...config.moderation.sensitiveWords,
         ]),
+    },
+    AiAuditService,
+    {
+      // AI 审核提供者：按配置选型，未知名称告警后回退内置确定性规则实现。
+      provide: AI_AUDIT_PROVIDER,
+      inject: [APP_CONFIG, SENSITIVE_WORD_MATCHER],
+      useFactory: (config: AppConfig, scanner: SensitiveWordScanner) => {
+        const name = config.moderation.aiAudit.provider;
+        if (name !== "heuristic") {
+          console.warn(
+            `[config] unknown APP_AI_AUDIT_PROVIDER="${name}", falling back to heuristic`,
+          );
+        }
+        return new HeuristicAiAuditProvider(scanner);
+      },
     },
     {
       // 本地盘实现总是实例化：storage.type 非 minio 时它是默认媒体存储，也便于单独测试。

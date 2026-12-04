@@ -138,9 +138,62 @@ export default function DashboardPage() {
             />
           </Col>
         </Row>
+        <Divider orientation="left">推荐埋点（近 24 小时）</Divider>
+        <Row gutter={[16, 16]}>
+          <Col xs={24} sm={12} xl={6}>
+            <StatCard
+              title="曝光（事实表）"
+              value={metrics?.exposure24h ?? 0}
+              icon={<EyeOutlined />}
+              color="#2563eb"
+            />
+          </Col>
+          <Col xs={24} sm={12} xl={6}>
+            <StatCard
+              title="点击"
+              value={metrics?.click24h ?? 0}
+              icon={<BarChartOutlined />}
+              color="#059669"
+            />
+          </Col>
+          <Col xs={24} sm={12} xl={6}>
+            <StatCard
+              title="点击率"
+              value={Number(((metrics?.ctr24h ?? 0) * 100).toFixed(2))}
+              suffix="%"
+              precision={2}
+              icon={<ThunderboltOutlined />}
+              color="#d97706"
+            />
+          </Col>
+          <Col xs={24} sm={12} xl={6}>
+            <StatCard
+              title="曝光用户数"
+              value={metrics?.exposedUsers24h ?? 0}
+              icon={<TeamOutlined />}
+              color="#0891b2"
+            />
+          </Col>
+        </Row>
+        <div className="dashboard-experiments">
+          {(metrics?.experiments ?? []).length === 0 ? (
+            <Alert
+              type="info"
+              showIcon
+              message="近 24 小时没有带实验桶的曝光"
+              description="未命中实验的曝光只写入空实验名，命中后这里会按实验与变体列出曝光量。"
+            />
+          ) : (
+            (metrics?.experiments ?? []).map((item) => (
+              <Tag key={item.experiment + ":" + item.bucket} color="blue">
+                {item.experiment} / {item.bucket}：{item.exposures}
+              </Tag>
+            ))
+          )}
+        </div>
         <Divider orientation="left">审核实时状态</Divider>
         <Row gutter={[16, 16]}>
-          <Col xs={24} md={8}>
+          <Col xs={24} md={6}>
             <StatCard
               title="待审核"
               value={auditStats?.pending ?? 0}
@@ -148,7 +201,7 @@ export default function DashboardPage() {
               color="#d97706"
             />
           </Col>
-          <Col xs={24} md={8}>
+          <Col xs={24} md={6}>
             <StatCard
               title="今日已审核"
               value={auditStats?.reviewedToday ?? 0}
@@ -156,12 +209,20 @@ export default function DashboardPage() {
               color="#059669"
             />
           </Col>
-          <Col xs={24} md={8}>
+          <Col xs={24} md={6}>
             <StatCard
               title="一级实时队列"
               value={auditStats?.realtimePending ?? 0}
               icon={<SafetyOutlined />}
               color="#4f46e5"
+            />
+          </Col>
+          <Col xs={24} md={6}>
+            <StatCard
+              title="AI 高风险待审"
+              value={metrics?.highRiskPending ?? 0}
+              icon={<SafetyOutlined />}
+              color="#dc2626"
             />
           </Col>
         </Row>
