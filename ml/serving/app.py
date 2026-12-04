@@ -1,7 +1,7 @@
 """XGBoost 粗排与 ONNX 精排的 FastAPI 推理服务。
 
 两个模型从 ``MODEL_DIR`` 独立加载；artifact metadata、feature schema、输入维度、输出顺序或
-``fine-hash-v1`` 契约任一不一致都会 fail-closed。不可用模型的端点返回 HTTP 503，健康状态为
+``fine-v2`` 契约任一不一致都会 fail-closed。不可用模型的端点返回 HTTP 503，健康状态为
 ``degraded``/``not_ready``，另一模型仍可独立服务；缺少可选运行库也只影响对应模型槽位。
 """
 
@@ -51,7 +51,7 @@ coarse_model: Any = None
 fine_model: Any = None
 EXPECTED_COARSE_FEATURE_DIM = 50
 EXPECTED_FINE_FEATURE_DIM = 500
-EXPECTED_FINE_CONTRACT_VERSION = "fine-hash-v1"
+EXPECTED_FINE_CONTRACT_VERSION = "fine-v2"
 # 单次推理 batch 上限：防止超大请求拖垮模型推理与响应内存（与维度校验同为 400 拒绝）。
 MAX_BATCH_SIZE = 4096
 coarse_feature_dim = EXPECTED_COARSE_FEATURE_DIM
@@ -251,7 +251,7 @@ def load_xgboost(model_dir: str) -> None:
 
 
 def load_onnx(model_dir: str) -> None:
-    """加载 500D fine-hash-v1 ONNX，并校验六目标输出名称及固定顺序。
+    """加载 500D fine-v2 ONNX，并校验六目标输出名称及固定顺序。
 
     依赖、文件、输入 shape 或契约任一失败都保持 ``fine_model`` 为空，使精排端点返回 503；
     动态 batch 可以是符号值，但第二维必须静态等于 500。
@@ -394,7 +394,7 @@ async def predict_coarse(request: CoarseRequest) -> CoarseResponse:
 
 @app.post("/v1/predict/fine", response_model=FineResponse)
 async def predict_fine(request: FineRequest) -> FineResponse:
-    """计算 500D fine-hash-v1，并按固定名称返回六个任务的整批得分。"""
+    """计算 500D fine-v2，并按固定名称返回六个任务的整批得分。"""
     if fine_model is None:
         raise HTTPException(status_code=503, detail="精排模型没加载")
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """旧版独立 GPU 实验脚本，不是可部署到 Serving 的训练器。
 
-脚本使用仓库内相对路径、one-hot ID 区块和确定性随机填充，而非 ``fine-hash-v1``；
+脚本使用仓库内相对路径、one-hot ID 区块和确定性随机填充，而非 ``fine-v2``；
 它只写 PyTorch state dict，不包含 ``serving.app`` 要求的 ONNX/schema/artifact bundle。
 注册或部署模型应使用 ``train_dcnv2.py``，本文件只用于复现早期探索实验。
 """
@@ -106,7 +106,7 @@ class DCNV2(nn.Module):
     ):
         """构建交叉塔、共享 MLP 与 ``num_tasks`` 个 sigmoid 二分类头。
 
-        这是历史 GPU 实验模型，不加载线上 fine-hash-v1 schema；默认维度仅与其数值宽度相同。
+        这是历史 GPU 实验模型，不加载线上 fine-v2 schema；默认维度仅与其数值宽度相同。
         """
         super().__init__()
         self.cross = CrossNetworkV2(input_dim, num_layers=3)
@@ -138,7 +138,7 @@ class DCNV2(nn.Module):
 def build_500dim_features(
     df: pd.DataFrame,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
-    """构造实验性 500 维特征；该布局不满足线上 fine-hash-v1 契约。"""
+    """构造实验性 500 维特征；该布局不满足线上 fine-v2 契约。"""
     df = df.reset_index(drop=True).copy()
     feats = []
     # 1. 基础统计特征 ~50维

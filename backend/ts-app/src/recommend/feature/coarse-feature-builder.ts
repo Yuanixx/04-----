@@ -201,13 +201,21 @@ export class CoarseFeatureBuilder {
    */
   static stableHash(modulo: number, ...parts: string[]): number {
     if (modulo <= 0) throw new Error("modulo must be positive");
+    // 取模后归一到 [0,1)；
+    return CoarseFeatureBuilder.stableBucket(modulo, ...parts) / modulo;
+  }
+
+  /**
+   * 稳定桶下标：同一 MD5 前 64 位整数对 buckets 取余，返回 [0,buckets)。
+   * 直接用整数取模而不是 (hash/buckets)*buckets，避免浮点折算导致边界桶偶发偏移。
+   */
+  static stableBucket(buckets: number, ...parts: string[]): number {
+    if (buckets <= 0) throw new Error("buckets must be positive");
     // "|" 分隔防拼接歧义（"ab"+"c" 与 "a"+"bc" 产生不同哈希键）。
     const key = parts.join("|");
     const digest = createHash("md5").update(key, "utf8").digest();
-    // BigInt 读取前 64 位避免 Number 精度丢失；取模后归一到 [0,1)。
-    const firstEightBytes = digest.readBigUInt64BE(0);
-    const remainder = firstEightBytes % BigInt(modulo);
-    return Number(remainder) / modulo;
+    // BigInt 读取前 64 位避免 Number 精度丢失。
+    return Number(digest.readBigUInt64BE(0) % BigInt(buckets));
   }
 }
 

@@ -73,18 +73,18 @@ def test_feature_schema_is_required(tmp_path):
 def test_feature_schema_requires_matching_version_when_configured(tmp_path):
     """测试点：配置契约版本时 schema 与 metadata 必须同时匹配该版本。
 
-    预置：schema 与 metadata 均为 fine-hash-v1；步骤：以相同版本校验（应通过）
+    预置：schema 与 metadata 均为 fine-v2；步骤：以相同版本校验（应通过）
     再以 fine-hash-v2 校验；预期：前者返回真值、后者抛出消息含"契约"的
     ValueError。防止新旧契约制品混载。
     """
-    path = _write_schema(tmp_path, contract="fine-hash-v1")
+    path = _write_schema(tmp_path, contract="fine-v2")
     metadata = {
         "feature_names": ["a", "b"],
         "stats": {"num_features": 2},
-        "feature_contract_version": "fine-hash-v1",
+        "feature_contract_version": "fine-v2",
     }
 
-    assert _validate_feature_schema(str(path), metadata, 2, "fine-hash-v1")
+    assert _validate_feature_schema(str(path), metadata, 2, "fine-v2")
     with pytest.raises(ValueError, match="契约"):
         _validate_feature_schema(str(path), metadata, 2, "fine-hash-v2")
 

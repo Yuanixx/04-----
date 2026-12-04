@@ -77,9 +77,9 @@ Java 调用 FastAPI `/v1/predict/coarse`。成功时按 XGBoost 分数保留 Top
 
 ### 精排与融合
 
-Top 500 进入固定 500 维特征。前 50 维复用 coarse；`fine-hash-v1` 虽保留画像、内容、交叉、行为序列、上下文和统计组合等命名组，但后 450 维当前全部是 `(user_id,note_id,feature_name)` 的稳定 MD5 hash，不能等同于这些真实数据或完整在线 Feature Store。
+Top 500 进入固定 500 维特征。前 50 维复用 coarse；`fine-v2` 的后 450 维按六个语义分组真实计算：用户画像 50（计数对数归一、贝叶斯转化率、活跃度、兴趣标签分布桶）、笔记内容 100（图片/正文长度、笔记与作者统计、类目/标签/作者身份桶）、交叉 100（标签交集、类目亲和、类目 CTR、用户×标签/作者/类目桶）、行为序列 100（最近 5 个类目槽位、分布、位置权重、转移与衰减计数）、上下文 50（UTC 小时/星期/时段、时间×类目桶）、统计组合 50（用户与笔记统计差、置信度、量级比）。取值统一在 [0,1]，仍不是完整在线 Feature Store：离线 canonical 交互没有标签/正文/图片列，训练侧这些维度回落 0。
 
-Java 与 Python 共享 `coarse-v1` 和 `fine-hash-v1`：两组 canonical input 的 50D coarse 与 450D fine extension 跨端 float32 最大绝对误差均为 0，且 fine 保持前 50D 不变。这个结果不覆盖 Redis/PG 实时读取与离线聚合的同快照/PIT 对齐，也不提升 hash 特征语义质量，因此两个真实 bundle 仍只是待继续验收的 `candidate`。
+Java 与 Python 共享 `coarse-v1` 和 `fine-v2`：3 组 golden（活跃用户、冷启动、大 ID 高量）的 50D coarse 与 450D fine extension 跨端 float32 逐位相等，且 fine 保持前 50D 不变。这个结果不覆盖 Redis/PG 实时读取与离线聚合的同快照/PIT 对齐，因此两个真实 bundle 仍只是待继续验收的 `candidate`；旧 `fine-hash-v1` 契约与其 ONNX 制品已作废，需按 `fine-v2` 重训。
 
 Java 调用 `/v1/predict/fine` 获取六目标分数。非 synthetic MovieLens DCN-V2 ONNX 已在 `recsys-model-serving-final` 返回六目标，当前源码 opt-in Java live test 也验证了 500D 成功/499D 400；但 Collect/Comment/Share 训练集零正样本，不能把对应输出当作有质量证据的预测。未挂载或调用失败时仍走可复现的统计降级。六目标按动态权重做几何融合：
 
@@ -140,8 +140,8 @@ score = ctr^0.20
 - 真实训练的用户/物料 embedding 持续写入与版本切换；
 - 可复现的离线 ItemCF/向量评估及线上指标；
 - 用平台曝光与完整六目标正负样本重训/评估 DCN-V2，补 candidate/champion 发布和回滚；
-- Feed 曝光事件生产、PIT 样本生成，以及超出 `coarse-v1` / `fine-hash-v1` 纯公式层的线上快照/离线聚合一致性检查；
-- RedisBloom、跨 Session 长期去重、容量/延迟/故障注入压测；
+- Feed 曝光事件生产、PIT 样本生成，以及超出 `coarse-v1` / `fine-v2` 纯公式层的线上快照/离线聚合一致性检查；
+- 跨 Session 长期去重、容量/延迟/故障注入压测；
 - 广告库存、预算、频控和归因。
 
 训练与制品状态见 [08-训练管道.md](./08-%E8%AE%AD%E7%BB%83%E7%AE%A1%E9%81%93.md)，验证命令见 [验收矩阵](../01-%E9%A1%B9%E7%9B%AE%E6%89%8B%E5%86%8C/03-%E9%AA%8C%E6%94%B6%E7%9F%A9%E9%98%B5.md)。

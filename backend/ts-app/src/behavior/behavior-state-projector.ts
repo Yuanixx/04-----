@@ -72,10 +72,15 @@ export class BehaviorStateProjector {
     clicked: boolean,
   ): Promise<void> {
     const exposedKey = "user:" + userId + ":exposed";
+    // 用户级曝光/点击计数：fine-v2 用户画像特征读取 user:{id}:stats 的这两个字段，
+    // 与笔记级统计同一次投影写入，避免在线只读不写导致画像特征恒为 0。
+    const userStatsKey = "user:" + userId + ":stats";
     await this.pipeline((p) => {
       p.hincrby(this.statsKey(noteId), "exposure_count", 1);
+      p.hincrby(userStatsKey, "exposure_count", 1);
       if (clicked) {
         p.hincrby(this.statsKey(noteId), "click_count", 1);
+        p.hincrby(userStatsKey, "click_count", 1);
       }
       p.sadd(exposedKey, String(noteId));
       // 已曝光集合保留 7 天，过期后同一笔记才会重新进入曝光统计（对应 Java 基线）。

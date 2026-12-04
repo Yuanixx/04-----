@@ -14,11 +14,11 @@ export const COARSE_DIM = 50;
 /** 粗排特征契约版本，固定 50 维名称、顺序和公式。机器可读契约位于 feature-contracts/coarse-v1.json。 */
 export const COARSE_CONTRACT_VERSION = "coarse-v1";
 
-/** {@code fine-hash-v1} 在线向量维度。 */
+/** {@code fine-v2} 在线向量维度。 */
 export const FINE_DIM = 500;
 
-/** 精排基线契约：前50维 coarse-v1，后450维是跨语言稳定的身份交叉哈希。 */
-export const FINE_CONTRACT_VERSION = "fine-hash-v1";
+/** 精排契约：前50维 coarse-v1，后450维是用户画像、笔记内容、交叉、行为序列、上下文与统计组合。 */
+export const FINE_CONTRACT_VERSION = "fine-v2";
 
 /** 笔记向量维度，与数据库中的 {@code VECTOR(128)} 列契约一致。 */
 export const EMBEDDING_DIM = 128;
@@ -81,9 +81,9 @@ export const COARSE_FEATURE_NAMES: readonly string[] = [
 ];
 
 /**
- * 精排500维特征名称，前50维和粗排完全一致，后450维保留六个命名空间，
- * 但 fine-hash-v1 的值统一为 MD5(userId|noteId|featureName) 的稳定身份交叉基线。
- * 真实画像、内容 embedding、序列和多窗口统计必须通过新契约发布并重训，不能在同一版本内替换公式。
+ * 精排500维特征名称，前50维和粗排完全一致，后450维按六个语义分组：
+ * 用户画像（50）、笔记内容（100）、用户×笔记交叉（100）、行为序列（100）、上下文（50）、统计组合（50）。
+ * 各组公式由 fine-v2 契约固定；调整名称、顺序或公式必须发布新契约并重新训练模型。
  */
 export const FINE_FEATURE_NAMES: readonly string[] = buildFineFeatureNames();
 

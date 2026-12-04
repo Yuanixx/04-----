@@ -4,7 +4,7 @@
 在影子样本集上对比 candidate 与 champion（或多目标基线）：
 
 - 输入样本与 ``pit_join.py`` 输出格式兼容：{user_id, note_id, features:[D], labels:{ctr,like,collect,dwell,comment,share}}；
-  D=500 走 ``fine-hash-v1`` 契约，D=50 走 ``coarse-v1`` 契约（粗排只有 ctr 一列分数，其余目标 0）。
+  D=500 走 ``fine-v2`` 契约，D=50 走 ``coarse-v1`` 契约（粗排只有 ctr 一列分数，其余目标 0）。
 - 指标：每个 target 的 AUC（样本数不足或单类全为 0 时跳过并记录）、按 user 分组的 NDCG@k
   （score/relevance = 六目标预测/标签的加权和，权重 ``--weights`` 默认 [1,1,1,0.5,1,1]）、
   按 ``crc32(user_id) % 10`` 的 10 群分群 NDCG。
@@ -224,7 +224,7 @@ def load_predictor(model_path: str | Path) -> Predictor:
 
     ``model_path`` 可以是模型文件，也可以是包含模型文件的 bundle 目录（dcnv2/ 或 xgb/
     布局）。校验规则镜像 ``ml/serving/app.py`` 的 fail-closed 语义：artifact_schema_version、
-    feature_schema 维度/名称/顺序、metadata 一致性与 fine-hash-v1 契约版本任一不一致都抛错，
+    feature_schema 维度/名称/顺序、metadata 一致性与 fine-v2 契约版本任一不一致都抛错，
     不允许通过默认值绕过；``synthetic_smoke_only`` 工件拒绝加载。
     """
     path = Path(model_path)

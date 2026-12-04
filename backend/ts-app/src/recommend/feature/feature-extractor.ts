@@ -21,6 +21,7 @@ import {
 } from "./feature-definition";
 import { CoarseFeatureBuilder } from "./coarse-feature-builder";
 import { FineFeatureBuilder } from "./fine-feature-builder";
+import type { FineFeatureInput } from "./fine-feature-input";
 import type { RecallResult } from "../recall/recall-channel";
 import type { CandidateResult } from "../recall/recall-orchestrator";
 import type { RankedNote } from "../ranking/ranking.service";
@@ -29,8 +30,9 @@ import type { RankedNote } from "../ranking/ranking.service";
 export type FeatureCandidate = RecallResult | CandidateResult | RankedNote;
 
 /**
- * 在线特征提取入口。粗排前 50 维由 {@code coarse-v1} 构造；精排在其后追加 {@code fine-hash-v1}
- * 的 450 维身份交叉。名称、顺序与公式由版本化契约固定，变更契约必须同步离线构造器并重新训练模型。
+ * 在线特征提取入口。粗排前 50 维由 {@code coarse-v1} 构造；精排在其后追加 {@code fine-v2}
+ * 的 450 维扩展（用户画像、笔记内容、交叉、行为序列、上下文、统计组合）。
+ * 名称、顺序与公式由版本化契约固定，变更契约必须同步离线构造器并重新训练模型。
  *
  * <p>Redis 统计读取失败以及笔记/标签/图片计数读取失败都会回填契约默认值，
  * 不中止整批提取。不受支持的候选类型会被静默忽略，因此公开调用方应只传入已声明的候选记录。
@@ -117,8 +119,8 @@ export class FeatureExtractor {
   }
 
   /**
-   * 构造 500 维 {@code fine-hash-v1} 向量：前 50 维复用粗排契约，后 450 维
-   * 为稳定身份交叉。本版本不包含真实画像 embedding 或行为序列 embedding。
+   * 构造 500 维 {@code fine-v2} 向量：前 50 维复用粗排契约，后 450 维由在线快照
+   * （用户/笔记/作者统计、兴趣标签、笔记标签与元信息、最近行为类目、UTC 时间）计算。
    */
   async extractFineFeatures(
     userId: number | null,
@@ -142,16 +144,20 @@ export class FeatureExtractor {
     const featureTime = new Date();
     const isWeekend = this.isWeekend(featureTime);
     const hour = featureTime.getUTCHours();
+    const timestampSeconds = Math.floor(featureTime.getTime() / 1000);
 
     const results: Float32Array[] = [];
-    // 循环结构与粗排对称，仅目标向量改为 500 维（前 50 维粗排前缀 + 后 450 维身份交叉）。
+    // 循环结构与粗排对称，仅目标向量改为 500 维（前 50 维粗排前缀 + 后 450 维精排扩展）。
     for (let i = 0; i < noteIds.length; i++) {
       const noteIdRaw = noteIds[i];
       // 归一化为 number | null：undefined 与 null 同样按缺失处理（与调用方契约一致）。
       const noteId: number | null = noteIdRaw == null ? null : noteIdRaw;
       const note = noteId == null ? undefined : noteMap.get(noteId);
       const stats = noteId == null ? {} : (noteStats.get(noteId) ?? {});
-      // 500 维缓冲：[0,50) 将被粗排契约覆盖，[50,500) 由身份交叉填充。
+      const imgCount = noteId == null ? 0 : (imageCounts.get(noteId) ?? 0);
+      const tags =
+        noteId == null ? new Set<string>() : (noteTags.get(noteId) ?? new Set());
+      // 500 维缓冲：[0,50) 由 coarse-v1 覆盖，[50,500) 由 fine-v2 扩展填充。
       const featureVector = new Float32Array(FINE_DIM);
       const candidate = candidates[i];
       // i < candidates.length 由循环条件保证，守卫仅为满足 noUncheckedIndexedAccess。
@@ -164,8 +170,8 @@ export class FeatureExtractor {
         userId,
         noteId,
         note,
-        noteId == null ? 0 : (imageCounts.get(noteId) ?? 0),
-        noteId == null ? new Set() : (noteTags.get(noteId) ?? new Set()),
+        imgCount,
+        tags,
         stats,
         userStats,
         userTags,
@@ -175,16 +181,96 @@ export class FeatureExtractor {
         hour,
         candidate,
       );
-      // 再追加 450 维身份交叉：缺失 id 以空串参与 MD5，与离线训练的缺省键分布一致。
-      FineFeatureBuilder.fillIdentityExtension(
+      // 再按 fine-v2 契约填充 450 维扩展：同一份批量快照，禁止二次访问 Redis/DB。
+      FineFeatureBuilder.fillExtension(
         featureVector,
-        userId == null ? "" : String(userId),
-        noteId == null ? "" : String(noteId),
+        this.buildFineInput(
+          userId,
+          noteId,
+          note,
+          imgCount,
+          tags,
+          stats,
+          userStats,
+          userTags,
+          recentCats,
+          activityCount,
+          timestampSeconds,
+        ),
       );
       // 同序追加，保证调用方能按下标把候选与 500 维向量对齐。
       results.push(featureVector);
     }
     return results;
+  }
+
+  /**
+   * 把已读取的批量快照装配成 {@code fine-v2} 契约输入。
+   * 所有缺失字段回落契约中性值（计数 0、字符串空串、列表空），构造器不会再补默认值。
+   */
+  private buildFineInput(
+    userId: number | null,
+    noteId: number | null,
+    note: NoteEntity | undefined,
+    imageCount: number,
+    noteTags: Set<string>,
+    stats: Record<string, number>,
+    userStats: Record<string, number>,
+    userTags: Set<string>,
+    recentCats: number[],
+    activityCount: number,
+    timestampSeconds: number,
+  ): FineFeatureInput {
+    // 类目/作者与粗排同源：缺失时类目为空串（哈希桶落到空键），作者侧统计键回退到 0。
+    const catId =
+      note != null && note.category_id != null ? note.category_id : 0;
+    const hasCategory = note != null && note.category_id != null;
+    const hasAuthor = note != null && note.user_id != null;
+    const authorId = hasAuthor && note != null ? note.user_id : 0;
+    // 作者侧统计两级回退：优先笔记级聚合字段，缺失再查用户画像中的按作者计数。
+    const authorExposure =
+      stats.author_exposure_count ??
+      userStats["author_exposure_" + authorId] ??
+      0.0;
+    const authorClick =
+      stats.author_click_count ?? userStats["author_click_" + authorId] ?? 0.0;
+    return {
+      userId: userId == null ? "" : String(userId),
+      noteId: noteId == null ? "" : String(noteId),
+      timestampSeconds,
+      user: {
+        // 用户级计数来自 behavior/离线 PIT 写入的 user:{id}:stats Hash，缺失按 0 计。
+        exposure: userStats.exposure_count ?? 0.0,
+        click: userStats.click_count ?? 0.0,
+        like: userStats.like_count ?? 0.0,
+        collect: userStats.collect_count ?? 0.0,
+        comment: userStats.comment_count ?? 0.0,
+        activityCount,
+      },
+      userTags: Array.from(userTags),
+      userCategory: {
+        exposure: userStats["cat_exposure_" + catId] ?? 0.0,
+        click: userStats["cat_click_" + catId] ?? 0.0,
+      },
+      note: {
+        categoryId: hasCategory ? String(catId) : "",
+        authorId: hasAuthor ? String(authorId) : "",
+        contentLength:
+          note != null && note.content != null ? note.content.length : 0,
+        imageCount,
+        ageHours: this.computeAgeHours(note != null ? note.created_at : null),
+        exposure: stats.exposure_count ?? 0.0,
+        click: stats.click_count ?? 0.0,
+        like: stats.like_count ?? 0.0,
+        collect: stats.collect_count ?? 0.0,
+        comment: stats.comment_count ?? 0.0,
+        authorExposure,
+        authorClick,
+        tags: Array.from(noteTags),
+      },
+      // 最近行为类目保持"最新在前"的顺序，重复类目不去重（序列信号）。
+      recentCategories: recentCats.map((value) => String(value)),
+    };
   }
 
   /** 粗排与精排共用的批量数据加载，一次取齐笔记、图片、标签、统计与用户画像。 */

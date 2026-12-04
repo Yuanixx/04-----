@@ -1,6 +1,6 @@
 """训练并导出 canonical 六目标 DCN-V2 精排模型。
 
-输入契约是 ``fine-hash-v1``：按 ``FINE_FEATURE_NAMES`` 排列的 500 个 float32；输出按
+输入契约是 ``fine-v2``：按 ``FINE_FEATURE_NAMES`` 排列的 500 个 float32；输出按
 ctr/like/collect/dwell/comment/share 固定顺序给出概率。完整的曝光级 ``label_*`` 列保留多热
 监督，缺少完整列的旧数据才按 ``event_type``/``dwell_time`` 回退映射。
 
@@ -312,7 +312,7 @@ def prepare_tensors(
     interactions: pd.DataFrame,
     feature_stats_source: pd.DataFrame | None = None,
 ) -> tuple:
-    """按 fine-hash-v1 特征/标签契约构造 float32 张量。
+    """按 fine-v2 特征/标签契约构造 float32 张量。
 
     六个可选 label 列全部存在时优先保留一条曝光的多动作标签；只存在部分列则整帧回退到
     event_type 派生映射，避免把两种语义混在同一训练批次。返回值还包含特征名和规范化数据。

@@ -30,7 +30,7 @@ class FakePredictor(shadow_canary.Predictor):
         self,
         scores_fn,
         feature_dim: int = DIM,
-        contract_version: str | None = "fine-hash-v1",
+        contract_version: str | None = "fine-v2",
     ):
         """注入打分函数并伪造合规 ModelMeta。
 
@@ -132,7 +132,7 @@ def weak_predictor(features: np.ndarray) -> np.ndarray:
 def make_bundle(
     tmp_path: Path,
     dim: int = DIM,
-    contract: str | None = "fine-hash-v1",
+    contract: str | None = "fine-v2",
     names: list[str] | None = None,
     smoke: bool = False,
     metadata_names: list[str] | None = None,
@@ -193,7 +193,7 @@ def test_candidate_better_than_champion_promotes():
     assert len(evidence["metrics"]["segments"]) >= 1
     assert all(0 <= item["segment"] <= 9 for item in evidence["metrics"]["segments"])
     assert evidence["model"]["feature_dim"] == DIM
-    assert evidence["model"]["contract_version"] == "fine-hash-v1"
+    assert evidence["model"]["contract_version"] == "fine-v2"
 
 
 def test_candidate_worse_than_champion_holds(monkeypatch):
@@ -230,7 +230,7 @@ def test_candidate_worse_than_champion_holds(monkeypatch):
         lambda name: promoted.append(name) or "2",
     )
     with pytest.raises(ValueError, match="--approved-by"):
-        shadow_canary.promote_to_champion("m", "2", "ev.json", "", DIM, "fine-hash-v1")
+        shadow_canary.promote_to_champion("m", "2", "ev.json", "", DIM, "fine-v2")
     assert not marked and not promoted
 
 

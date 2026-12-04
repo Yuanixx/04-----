@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import struct
+from collections import deque
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,7 +34,7 @@ import pandas as pd
 ARTIFACT_SCHEMA_VERSION = "1.0"
 SYNTHETIC_MANIFEST_SCHEMA_VERSION = "1.0"
 COARSE_CONTRACT_VERSION = "coarse-v1"
-FINE_CONTRACT_VERSION = "fine-hash-v1"
+FINE_CONTRACT_VERSION = "fine-v2"
 
 # 多任务标签顺序，和模型输出塔顺序严格对应，加 share 一共 6 个
 EVENT_LABELS = ("ctr", "like", "collect", "dwell", "comment", "share")
@@ -280,14 +281,25 @@ class FeatureAggregationState:
 # --- 基础工具函数 ---
 
 
+def _stable_remainder(parts: Sequence[object], mod: int) -> int:
+    """MD5(parts 以 "|" 拼接) 前 8 字节无符号大端整数对 mod 取余。"""
+    key = "|".join(str(part) for part in parts).encode("utf-8")
+    digest = hashlib.md5(key).digest()
+    return struct.unpack(">Q", digest[:8])[0] % mod
+
+
 def stable_hash(*args, mod: int = 2**31) -> float:
     """coarse-v1 的跨语言稳定哈希：MD5 前 8 字节按无符号大端整数取模。
     同一组文本输入永远返回同一个值，Java/Python 跨进程可复现。
     """
-    key = "|".join(str(a) for a in args).encode("utf-8")
-    h = hashlib.md5(key).digest()
-    val = struct.unpack(">Q", h[:8])[0]
-    return (val % mod) / mod
+    return _stable_remainder(args, mod) / mod
+
+
+def stable_bucket(value: str, buckets: int) -> int:
+    """fine-v2 的稳定桶下标：整数取模而非 (hash/buckets)*buckets，避免浮点边界偏移。"""
+    if buckets <= 0:
+        raise ValueError("buckets 必须为正数")
+    return _stable_remainder((value,), buckets)
 
 
 def bayes_smooth(
@@ -832,76 +844,426 @@ def build_coarse_feature_frame(
 
 # --- 精排特征构造（500 维）---
 
+# fine-v2 的平滑强度、桶饱和计数与最近行为窗口；与 TS FineFeatureBuilder 常量一一对应。
+FINE_BAYES_PRIOR_COUNT = 10.0
+FINE_BUCKET_SATURATION = 3.0
+FINE_RECENT_ACTION_LIMIT = 5
 
-def _hash_feature_group(data: pd.DataFrame, prefix: str, count: int) -> pd.DataFrame:
-    """按 (user_id, note_id, feat_name) 稳定哈希生成一组特征，避免逐列 insert 造成 DataFrame 碎片化。
-    返回 count 列的 DataFrame，列名按 prefix_{i} 命名，后面统一 pd.concat 拼上去，性能好还不告警。
+
+def _log_norm(value: object, cap: float) -> float:
+    """log1p 压缩长尾并归一，截断到 [0,1]。"""
+    number = max(_as_number(value), 0.0)
+    return min(math.log1p(number) / math.log1p(cap), 1.0)
+
+
+def _bayes_ratio(positive: object, total: object, prior: float) -> float:
+    """贝叶斯平滑转化率，样本越少越贴近先验。"""
+    pos = max(_as_number(positive), 0.0)
+    den = max(_as_number(total), 0.0)
+    return (pos + FINE_BAYES_PRIOR_COUNT * prior) / (den + FINE_BAYES_PRIOR_COUNT)
+
+
+def _clamp01(value: float) -> float:
+    return 0.0 if value < 0.0 else (1.0 if value > 1.0 else value)
+
+
+def _counter_buckets(values: Sequence[str], buckets: int) -> list[float]:
+    """每个值落入稳定哈希桶并计数，单桶封顶饱和后归一。"""
+    counts = [0] * buckets
+    for value in values:
+        counts[stable_bucket(value, buckets)] += 1
+    return [min(count, FINE_BUCKET_SATURATION) / FINE_BUCKET_SATURATION for count in counts]
+
+
+def _one_hot(value: str, buckets: int) -> list[float]:
+    """稳定哈希桶置 1，其余 0。"""
+    out = [0.0] * buckets
+    out[stable_bucket(value, buckets)] = 1.0
+    return out
+
+
+def _as_number(value: object) -> float:
+    """容错转数值：None、脏字符串与非有限值统一归零。"""
+    if value is None:
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
+def _as_text(value: object) -> str:
+    return "" if value is None else str(value)
+
+
+def _unique_strings(raw: object) -> list[str]:
+    """标签列表去重（保序）并丢弃空串，与 TS distinctStrings 对齐。"""
+    if raw is None:
+        return []
+    result: list[str] = []
+    for item in raw:  # type: ignore[union-attr]
+        text = _as_text(item)
+        if text and text not in result:
+            result.append(text)
+    return result
+
+
+def _sequence_strings(raw: object) -> list[str]:
+    """行为序列保序保留重复，仅丢弃空串。"""
+    if raw is None:
+        return []
+    return [text for text in (_as_text(item) for item in raw) if text]  # type: ignore[union-attr]
+
+
+def build_fine_extension(snapshot: Mapping[str, object]) -> list[float]:
+    """按 fine-v2 契约把在线/离线快照算成 450 维精排扩展（float32 精度）。
+
+    参数 ``snapshot`` 与 ``feature-contracts/fine-v2.json`` 的 ``golden_cases`` 输入结构一致：
+    用户统计、兴趣标签、类目统计、笔记属性与统计、作者统计、最近行为类目与 UTC 时间。
+    缺失字段按契约中性值处理，返回长度 450、取值 [0,1] 的 float32 列表。
     """
-    uids = data["user_id"].astype(str).to_numpy()
-    nids = data["note_id"].astype(str).to_numpy()
-    mat = np.empty((len(data), count), dtype=np.float32)
-    for i in range(count):
-        feat_name = f"{prefix}_{i}"
-        # 用 Python 层循环虽然慢一点，但对 smoke 数据量够了；关键是列一次性生成，最后 concat 解决碎片化
-        mat[:, i] = [
-            stable_hash(u, n, feat_name, mod=10000) for u, n in zip(uids, nids)
-        ]
-    return pd.DataFrame(
-        mat, columns=[f"{prefix}_{i}" for i in range(count)], index=data.index
+    user = snapshot.get("user") or {}
+    note = snapshot.get("note") or {}
+    user_category = snapshot.get("user_category") or {}
+    user_tags = _unique_strings(snapshot.get("user_tags"))
+    note_tags = _unique_strings(note.get("tags"))  # type: ignore[union-attr]
+    recent = _sequence_strings(snapshot.get("recent_categories"))
+    timestamp = int(_as_number(snapshot.get("timestamp")))
+    category = _as_text(note.get("category_id"))  # type: ignore[union-attr]
+    author = _as_text(note.get("author_id"))  # type: ignore[union-attr]
+    user_id = _as_text(snapshot.get("user_id"))
+    note_id = _as_text(snapshot.get("note_id"))
+
+    u_exposure = _as_number(user.get("exposure"))  # type: ignore[union-attr]
+    u_click = _as_number(user.get("click"))  # type: ignore[union-attr]
+    u_like = _as_number(user.get("like"))  # type: ignore[union-attr]
+    u_collect = _as_number(user.get("collect"))  # type: ignore[union-attr]
+    u_comment = _as_number(user.get("comment"))  # type: ignore[union-attr]
+    u_activity = _as_number(user.get("activity_count"))  # type: ignore[union-attr]
+
+    n_exposure = _as_number(note.get("exposure"))  # type: ignore[union-attr]
+    n_click = _as_number(note.get("click"))  # type: ignore[union-attr]
+    n_like = _as_number(note.get("like"))  # type: ignore[union-attr]
+    n_collect = _as_number(note.get("collect"))  # type: ignore[union-attr]
+    n_comment = _as_number(note.get("comment"))  # type: ignore[union-attr]
+    n_content = _as_number(note.get("content_length"))  # type: ignore[union-attr]
+    n_images = _as_number(note.get("image_count"))  # type: ignore[union-attr]
+    n_age = _as_number(note.get("age_hours"))  # type: ignore[union-attr]
+    n_author_exposure = _as_number(note.get("author_exposure"))  # type: ignore[union-attr]
+    n_author_click = _as_number(note.get("author_click"))  # type: ignore[union-attr]
+
+    uc_exposure = _as_number(user_category.get("exposure"))  # type: ignore[union-attr]
+    uc_click = _as_number(user_category.get("click"))  # type: ignore[union-attr]
+
+    out = [0.0] * (FINE_DIM - COARSE_DIM)
+
+    u_ctr = _bayes_ratio(u_click, u_exposure, 0.08)
+    u_like_rate = _bayes_ratio(u_like, u_exposure, 0.02)
+    u_collect_rate = _bayes_ratio(u_collect, u_exposure, 0.01)
+    u_comment_rate = _bayes_ratio(u_comment, u_exposure, 0.005)
+    u_engagement = min(
+        (u_like + 2.0 * u_collect + 3.0 * u_comment) / max(u_exposure, 1.0), 1.0
+    )
+    u_confidence = u_exposure / (u_exposure + 50.0)
+
+    # A 用户画像 50 维：聚合统计 + 兴趣标签分布桶
+    a = 0
+    out[a + 0] = _log_norm(u_exposure, 1000.0)
+    out[a + 1] = _log_norm(u_click, 100.0)
+    out[a + 2] = _log_norm(u_like, 50.0)
+    out[a + 3] = _log_norm(u_collect, 20.0)
+    out[a + 4] = _log_norm(u_comment, 20.0)
+    out[a + 5] = _log_norm(u_activity, 1000.0)
+    out[a + 6] = u_ctr
+    out[a + 7] = u_like_rate
+    out[a + 8] = u_collect_rate
+    out[a + 9] = u_comment_rate
+    out[a + 10] = u_engagement
+    out[a + 11] = u_confidence
+    out[a + 12] = _clamp01(u_click / max(u_exposure, 1.0))
+    out[a + 13] = _clamp01(u_like / max(u_click, 1.0))
+    out[a + 14] = _clamp01(len(user_tags) / 10.0)
+    out[a + 15] = 1.0 if u_exposure > 0.0 else 0.0
+    out[a + 16] = 1.0 if u_like > 0.0 else 0.0
+    out[a + 17] = _clamp01(u_collect / max(u_like, 1.0))
+    out[a + 18 : a + 50] = _counter_buckets(user_tags, 32)
+
+    # B 笔记内容 100 维：笔记属性/统计、作者统计、类目与标签身份桶
+    b = 50
+    n_ctr = _bayes_ratio(n_click, n_exposure, 0.08)
+    n_like_rate = _bayes_ratio(n_like, n_exposure, 0.02)
+    n_collect_rate = _bayes_ratio(n_collect, n_exposure, 0.01)
+    n_comment_rate = _bayes_ratio(n_comment, n_exposure, 0.005)
+    n_engagement = min(
+        (n_like + 2.0 * n_collect + 3.0 * n_comment) / max(n_exposure, 1.0), 1.0
+    )
+    n_confidence = n_exposure / (n_exposure + 50.0)
+    out[b + 0] = _log_norm(n_images, 10.0)
+    out[b + 1] = _clamp01(n_images / 10.0)
+    out[b + 2] = _clamp01(n_content / 2000.0)
+    out[b + 3] = _log_norm(n_content, 2000.0)
+    out[b + 4] = 1.0 if n_content > 0.0 else 0.0
+    out[b + 5] = _clamp01(len(note_tags) / 10.0)
+    out[b + 6] = _log_norm(n_exposure, 1000.0)
+    out[b + 7] = _log_norm(n_click, 100.0)
+    out[b + 8] = _log_norm(n_like, 50.0)
+    out[b + 9] = _log_norm(n_collect, 20.0)
+    out[b + 10] = _log_norm(n_comment, 20.0)
+    out[b + 11] = n_ctr
+    out[b + 12] = n_like_rate
+    out[b + 13] = n_collect_rate
+    out[b + 14] = n_comment_rate
+    out[b + 15] = n_engagement
+    out[b + 16] = n_confidence
+    out[b + 17] = _clamp01(n_click / max(n_exposure, 1.0))
+    out[b + 18] = math.exp(-max(n_age, 0.0) / 168.0)
+    out[b + 19] = _clamp01(n_age / 720.0)
+    out[b + 20] = _log_norm(n_author_exposure, 10000.0)
+    out[b + 21] = n_author_exposure / (n_author_exposure + 50.0)
+    out[b + 22] = _bayes_ratio(n_author_click, n_author_exposure, 0.08)
+    out[b + 23] = 1.0 if n_author_exposure > 0.0 else 0.0
+    out[b + 24] = 1.0 if n_images > 0.0 else 0.0
+    out[b + 25] = 1.0 if note_tags else 0.0
+    out[b + 26] = _clamp01(n_collect / max(n_like, 1.0))
+    out[b + 27] = _clamp01(n_comment / max(n_collect, 1.0))
+    out[b + 28] = 1.0 if n_exposure >= 100.0 else 0.0
+    out[b + 29] = 1.0 if n_exposure >= 1000.0 else 0.0
+    out[b + 30] = _clamp01(n_author_click / max(n_author_exposure, 1.0))
+    out[b + 31] = 1.0 if author else 0.0
+    out[b + 32] = 1.0 if category else 0.0
+    out[b + 33] = math.exp(-max(n_age, 0.0) / 24.0)
+    out[b + 34 : b + 50] = _one_hot(category, 16)
+    out[b + 50 : b + 66] = _counter_buckets(note_tags, 16)
+    out[b + 66 : b + 82] = _one_hot(author, 16)
+    out[b + 82 : b + 100] = _counter_buckets(
+        [category + "|" + tag for tag in note_tags], 18
     )
 
+    # C 用户×笔记交叉 100 维：标签交集、类目亲和、类目CTR 与身份交叉桶
+    c = 150
+    user_tag_set = set(user_tags)
+    shared = [tag for tag in note_tags if tag in user_tag_set]
+    union = list(dict.fromkeys(user_tags + note_tags))
+    uc_ctr_prior = _bayes_ratio(uc_click, uc_exposure, n_ctr)
+    uc_ctr_user = _bayes_ratio(uc_click, uc_exposure, u_ctr)
+    out[c + 0] = _clamp01(len(shared) / max(len(note_tags), 1))
+    out[c + 1] = _clamp01(len(shared) / max(len(union), 1))
+    out[c + 2] = 1.0 if shared else 0.0
+    out[c + 3] = 1.0 if recent and category and recent[0] == category else 0.0
+    out[c + 4] = 1.0 if category and category in recent else 0.0
+    out[c + 5] = uc_ctr_prior
+    out[c + 6] = _log_norm(uc_exposure, 100.0)
+    out[c + 7] = uc_ctr_user
+    out[c + 8] = _clamp01(0.5 + (uc_ctr_user - u_ctr) / 2.0)
+    out[c + 9] = _clamp01(u_confidence * n_confidence)
+    out[c + 10] = 1.0 if user_tags and note_tags else 0.0
+    out[c + 11] = _clamp01(u_ctr - uc_ctr_user + 0.5)
+    out[c + 12] = _clamp01(uc_ctr_user - u_ctr + 0.5)
+    out[c + 13] = _clamp01(uc_exposure / (uc_exposure + 10.0))
+    out[c + 14] = 1.0 if uc_exposure > 0.0 else 0.0
+    out[c + 15] = _clamp01(uc_ctr_prior - u_ctr + 0.5)
+    out[c + 16 : c + 32] = _counter_buckets(
+        [user_id + "|" + tag for tag in note_tags], 16
+    )
+    out[c + 32 : c + 48] = _counter_buckets(
+        [tag + "|" + category for tag in user_tags], 16
+    )
+    out[c + 48 : c + 64] = _one_hot(user_id + "|" + author, 16)
+    out[c + 64 : c + 80] = _one_hot(user_id + "|" + category, 16)
+    out[c + 80 : c + 100] = _counter_buckets(
+        [cat + "|" + category for cat in recent], 20
+    )
 
-def _fill_user_profile_block(data: pd.DataFrame) -> pd.DataFrame:
-    """用户 ID 派生的 50 维确定性哈希占位；它不包含真实用户画像。"""
-    return _hash_feature_group(data, "user_profile", 50)
+    # D 行为序列 100 维：槽位、分布、位置权重、类目命中、转移、位置交叉与衰减计数
+    d = 250
+    for k in range(5):
+        out[d + k] = 1.0 if k < len(recent) else 0.0
+    out[d + 5 : d + 35] = _counter_buckets(recent, 30)
+    for k in range(5):
+        if k >= len(recent):
+            continue
+        weight = _clamp01(1.0 - 0.2 * k)
+        out[d + 35 + 4 * k + stable_bucket(recent[k], 4)] = weight
+    for k in range(5):
+        out[d + 55 + k] = 1.0 if k < len(recent) and recent[k] == category else 0.0
+    out[d + 60 : d + 70] = _counter_buckets(
+        [recent[k] + "|" + recent[k + 1] for k in range(len(recent) - 1)], 10
+    )
+    out[d + 70 : d + 85] = _counter_buckets(
+        [str(k) + "|" + cat for k, cat in enumerate(recent)], 15
+    )
+    decayed = [0.0] * 15
+    weight = 1.0
+    for cat in recent:
+        decayed[stable_bucket(cat, 15)] += weight
+        weight *= 0.8
+    out[d + 85 : d + 100] = [_clamp01(value) for value in decayed]
+
+    # E 上下文 50 维：UTC 时间、时段指示、日内位置与时间×类目组合
+    e = 350
+    if timestamp > 0:
+        moment = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+        hour, minute, second = moment.hour, moment.minute, moment.second
+        weekday = moment.weekday()
+    else:
+        hour, minute, second, weekday = DEFAULT_HOUR_UTC, 0, 0, 0
+    out[e + 0] = hour / 23.0
+    out[e + 1] = 1.0 if weekday >= 5 else 0.0
+    out[e + 2 : e + 9] = _one_hot(str(weekday), 7)
+    out[e + 9 : e + 15] = _one_hot(str(hour // 4), 6)
+    out[e + 15] = 1.0 if hour < 6 or hour >= 22 else 0.0
+    out[e + 16] = 1.0 if 9 <= hour < 18 else 0.0
+    out[e + 17] = _log_norm(hour, 24.0)
+    out[e + 18] = _log_norm(weekday, 7.0)
+    out[e + 19] = _clamp01((hour * 3600 + minute * 60 + second) / 86400.0)
+    out[e + 20] = 1.0 if timestamp > 0 else 0.0
+    out[e + 21 : e + 37] = _one_hot("h" + str(hour) + "|c" + category, 16)
+    out[e + 37 : e + 50] = _counter_buckets(
+        ["w" + str(weekday) + "|h" + str(hour)], 13
+    )
+
+    # F 统计组合 50 维：用户与笔记统计的相对关系与统计桶组合
+    f = 400
+    f_user_ctr = _bayes_ratio(u_click, u_exposure, 0.08)
+    f_note_ctr = _bayes_ratio(n_click, n_exposure, 0.08)
+    f_user_like = _bayes_ratio(u_like, u_exposure, 0.02)
+    f_note_like = _bayes_ratio(n_like, n_exposure, 0.02)
+    f_user_collect = _bayes_ratio(u_collect, u_exposure, 0.01)
+    f_note_collect = _bayes_ratio(n_collect, n_exposure, 0.01)
+    f_user_comment = _bayes_ratio(u_comment, u_exposure, 0.005)
+    f_note_comment = _bayes_ratio(n_comment, n_exposure, 0.005)
+    out[f + 0] = _log_norm(u_exposure, 1000.0)
+    out[f + 1] = _log_norm(n_exposure, 1000.0)
+    out[f + 2] = _log_norm(u_exposure + n_exposure, 2000.0)
+    out[f + 3] = f_user_ctr
+    out[f + 4] = f_note_ctr
+    out[f + 5] = _clamp01(0.5 + (f_note_ctr - f_user_ctr) / 2.0)
+    out[f + 6] = f_user_like
+    out[f + 7] = f_note_like
+    out[f + 8] = _clamp01(0.5 + (f_note_like - f_user_like) / 2.0)
+    out[f + 9] = f_user_collect
+    out[f + 10] = f_note_collect
+    out[f + 11] = _clamp01(0.5 + (f_note_collect - f_user_collect) / 2.0)
+    out[f + 12] = f_user_comment
+    out[f + 13] = f_note_comment
+    out[f + 14] = _clamp01(0.5 + (f_note_comment - f_user_comment) / 2.0)
+    out[f + 15] = u_engagement
+    out[f + 16] = n_engagement
+    out[f + 17] = _clamp01(0.5 + (n_engagement - u_engagement) / 2.0)
+    out[f + 18] = u_confidence
+    out[f + 19] = n_confidence
+    out[f + 20] = _clamp01(u_confidence * n_confidence)
+    out[f + 21] = 1.0 if u_exposure > 0.0 and n_exposure > 0.0 else 0.0
+    out[f + 22] = 1.0 if u_exposure > 0.0 else 0.0
+    out[f + 23] = 1.0 if n_exposure > 0.0 else 0.0
+    out[f + 24] = _clamp01((u_exposure + 1.0) / (n_exposure + 1.0) / 100.0)
+    stat_keys = [
+        "ue" + str(int(_log_norm(u_exposure, 1000.0) * 5.0)),
+        "ne" + str(int(_log_norm(n_exposure, 1000.0) * 5.0)),
+        "uc" + str(int(f_user_ctr * 5.0)),
+        "nc" + str(int(f_note_ctr * 5.0)),
+    ]
+    out[f + 25 : f + 50] = _counter_buckets(stat_keys, 25)
+
+    # 统一按 float32 精度输出，和在线 Float32Array 写入语义一致。
+    return [float(np.float32(_clamp01(value))) for value in out]
 
 
-def _fill_note_content_block(data: pd.DataFrame) -> pd.DataFrame:
-    """笔记 ID 派生的 100 维确定性哈希占位；它不包含标题、正文或 NLP 表征。"""
-    return _hash_feature_group(data, "note_content", 100)
+def _build_fine_extension_frame(
+    data: pd.DataFrame, state: FeatureAggregationState
+) -> pd.DataFrame:
+    """按事件时间逐行装配 fine-v2 快照并计算 450 维扩展。
 
-
-def _fill_cross_block(data: pd.DataFrame) -> pd.DataFrame:
-    """用户 ID 与笔记 ID 联合派生的 100 维确定性哈希占位。"""
-    return _hash_feature_group(data, "cross_feature", 100)
-
-
-def _fill_sequence_block(data: pd.DataFrame) -> pd.DataFrame:
-    """用户/笔记 ID 派生的 100 维哈希占位；它没有读取真实行为序列。"""
-    return _hash_feature_group(data, "behavior_seq", 100)
-
-
-def _fill_context_block(data: pd.DataFrame) -> pd.DataFrame:
-    """50 维确定性哈希占位；当前没有读取设备、网络或场景字段。"""
-    return _hash_feature_group(data, "context_feature", 50)
-
-
-def _fill_stat_combo_block(data: pd.DataFrame) -> pd.DataFrame:
-    """50 维确定性哈希占位；当前没有计算 1h/1d/7d 窗口统计。"""
-    return _hash_feature_group(data, "stat_combo", 50)
+    最近行为类目按时间顺序在线累积，当前行只看到更早的行为（不泄漏自身标签）；
+    其余用户/笔记/作者统计与 ``coarse-v1`` 同源，来自调用方传入的历史窗口 ``state``。
+    规范交互列没有标签、正文与图片字段，这些维度回落契约中性值（训练侧已知偏差）。
+    """
+    recent_by_user: dict[str, deque[str]] = {}
+    rows: list[list[float]] = []
+    order = data.sort_values("timestamp", kind="stable").index
+    for index in order:
+        row = data.loc[index]
+        user_id = str(row["user_id"])
+        note_id = str(row["note_id"])
+        user_stat = state.user_stats.get(user_id, {})
+        note_stat = state.note_stats.get(note_id, {})
+        category = str(note_stat.get("category_id", row.get("category_id", "")))
+        author = str(note_stat.get("author_id", row.get("author_id", "")))
+        timestamp = float(row["timestamp"])
+        recent = recent_by_user.setdefault(
+            user_id, deque(maxlen=FINE_RECENT_ACTION_LIMIT)
+        )
+        snapshot = {
+            "user_id": user_id,
+            "note_id": note_id,
+            "timestamp": int(timestamp),
+            "user": {
+                "exposure": user_stat.get("exposure_count", 0),
+                "click": user_stat.get("click_count", 0),
+                "like": user_stat.get("like_count", 0),
+                "collect": user_stat.get("collect_count", 0),
+                "comment": user_stat.get("comment_count", 0),
+                "activity_count": user_stat.get("exposure_count", 0),
+            },
+            "user_tags": [],
+            "user_category": {
+                "exposure": state.user_category_exposure.get(
+                    (user_id, category), 0
+                ),
+                "click": state.user_category_clicks.get((user_id, category), 0),
+            },
+            "note": {
+                "category_id": category,
+                "author_id": author,
+                "content_length": 0,
+                "image_count": 0,
+                "age_hours": max((state.max_timestamp - timestamp) / 3600.0, 0.0)
+                if state.max_timestamp > 0
+                else 0.0,
+                "exposure": note_stat.get("exposure_count", 0),
+                "click": note_stat.get("click_count", 0),
+                "like": note_stat.get("like_count", 0),
+                "collect": note_stat.get("collect_count", 0),
+                "comment": note_stat.get("comment_count", 0),
+                "author_exposure": state.author_exposure.get(author, 0) if author else 0,
+                "author_click": state.author_clicks.get(author, 0) if author else 0,
+                "tags": [],
+            },
+            "recent_categories": list(recent),
+        }
+        rows.append(build_fine_extension(snapshot))
+        # 空类目不入序列，与后端只记录有效类目的口径一致。
+        if category:
+            recent.appendleft(category)
+    return pd.DataFrame(
+        rows,
+        index=order,
+        columns=FINE_FEATURE_NAMES[COARSE_DIM:],
+        dtype=np.float32,
+    )
 
 
 def build_fine_feature_frame(
     df: pd.DataFrame,
     stats_source: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """构造 fine-hash-v1 的 500 维精排特征。
-    前 50 维是粗排统计，后 450 维是明确标记的确定性哈希占位；跨语言数值一致性
-    由 parity 测试验证，但这些占位列不能被描述为真实画像、内容、序列或多窗口特征。
+    """构造 fine-v2 的 500 维精排特征。
+
+    前 50 维是 ``coarse-v1`` 粗排统计，后 450 维按契约计算用户画像、笔记内容、交叉、
+    行为序列、上下文与统计组合。``stats_source`` 应传时间切点之前的历史行，避免验证标签
+    泄漏进聚合统计；省略时沿用批处理行为。
     """
     data = validate_interactions(df, min_rows=1)
+    stats_data = (
+        data
+        if stats_source is None
+        else validate_interactions(stats_source, min_rows=1)
+    )
+    state = _compute_entity_stats(stats_data)
     coarse_feats = build_coarse_feature_frame(data, stats_source=stats_source)
-
-    blocks = [
-        coarse_feats,
-        _fill_user_profile_block(data),
-        _fill_note_content_block(data),
-        _fill_cross_block(data),
-        _fill_sequence_block(data),
-        _fill_context_block(data),
-        _fill_stat_combo_block(data),
-    ]
-    fine_feats = pd.concat(blocks, axis=1)
+    extension = _build_fine_extension_frame(data, state)
+    fine_feats = pd.concat([coarse_feats, extension.loc[data.index]], axis=1)
     return fine_feats.loc[:, FINE_FEATURE_NAMES].astype(np.float32)
 
 
