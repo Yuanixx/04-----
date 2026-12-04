@@ -193,10 +193,13 @@ jobs:
       - name: Apply database migrations
         working-directory: backend/ts-app
         run: npm run migrate
+      - name: Build backend
+        working-directory: backend/ts-app
+        run: npm run build
       - name: Start backend with Elasticsearch enabled
         working-directory: backend/ts-app
         run: |
-          npx tsx src/main.ts > /tmp/recsys-backend.log 2>&1 &
+          node dist/main.js > /tmp/recsys-backend.log 2>&1 &
           for attempt in $(seq 1 60); do
             status=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8082/api/v1/search?q=boot" || true)
             if [ -n "$status" ] && [ "$status" != "000" ]; then
@@ -336,10 +339,13 @@ jobs:
       - name: Apply database migrations
         working-directory: backend/ts-app
         run: npm run migrate
+      - name: Build backend
+        working-directory: backend/ts-app
+        run: npm run build
       - name: Start backend
         working-directory: backend/ts-app
         run: |
-          npx tsx src/main.ts > /tmp/recsys-backend.log 2>&1 &
+          node dist/main.js > /tmp/recsys-backend.log 2>&1 &
           for attempt in $(seq 1 60); do
             status=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8082/api/v1/notes?page=0&size=1" || true)
             if [ -n "$status" ] && [ "$status" != "000" ]; then
