@@ -259,6 +259,13 @@ jobs:
       TS_APP_PORT: "8082"
       JWT_ACCESS_SECRET: ci-recall-access-secret-0123456789ab
       JWT_REFRESH_SECRET: ci-recall-refresh-secret-0123456789
+      # 媒体存储指向真实 MinIO：上传/回放必须走对象存储，而不是本地盘。
+      APP_STORAGE_TYPE: minio
+      APP_MINIO_ENDPOINT: 127.0.0.1
+      APP_MINIO_PORT: "9000"
+      APP_MINIO_ACCESS_KEY: minioadmin
+      APP_MINIO_SECRET_KEY: minioadmin123
+      APP_MINIO_BUCKET: recsys-media
       RECALL_DSN: postgresql://recsys:recsys123@127.0.0.1:5432/recsys
       PYTHONPATH: ${{ github.workspace }}/ml
       PYTHONDONTWRITEBYTECODE: "1"
@@ -267,10 +274,21 @@ jobs:
       EVIDENCE_DIR: ${{ github.workspace }}/.ci/evidence
     steps:
       - uses: actions/checkout@v4
-      - name: Start PostgreSQL and Redis
-        run: >-
-          docker compose -f infra/docker/docker-compose.yml -p recsys-recall
-          up -d --wait postgres redis
+      - name: Start PostgreSQL, Redis and MinIO
+        # postgres/redis 依赖镜像内 healthcheck；MinIO 镜像不一定带 curl，
+        # 因此单独启动并用 runner 侧 curl 等 /minio/health/live，避免 --wait 卡死。
+        run: |
+          docker compose -f infra/docker/docker-compose.yml -p recsys-recall up -d --wait postgres redis
+          docker compose -f infra/docker/docker-compose.yml -p recsys-recall up -d minio
+          for attempt in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1; then
+              echo "minio is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f infra/docker/docker-compose.yml -p recsys-recall logs minio
+          exit 1
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -300,6 +318,13 @@ jobs:
           echo "backend did not become reachable"
           cat /tmp/recsys-backend.log
           exit 1
+      - name: Assert MinIO media upload and replay
+        # 真实对象存储闭环：上传写 MinIO（本地根目录不得出现该 key）→ 匿名 /media 回放字节一致，
+        # 同时验证伪装 PNG 400、匿名上传 401、不存在对象 404 三条安全边界。
+        run: >-
+          python3 tests/acceptance/media/verify_minio_media.py
+          --api-base-url http://127.0.0.1:8082
+          --local-root backend/ts-app/data/media
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -419,7 +444,9 @@ jobs:
           if-no-files-found: warn
       - name: Backend logs
         if: failure()
-        run: tail -n 200 /tmp/recsys-backend.log || true
+        run: |
+          tail -n 200 /tmp/recsys-backend.log || true
+          docker compose -f infra/docker/docker-compose.yml -p recsys-recall logs minio || true
       - name: Remove recall test stack
         if: always()
         run: >-
