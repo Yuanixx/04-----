@@ -115,7 +115,10 @@ describe("BehaviorReportService", () => {
 
     expect(result).toEqual({ accepted: 1, duplicate: 0, rejected: 3 });
     expect(update).toHaveBeenCalledTimes(1);
-    expect(String(update.mock.calls[0]?.[0])).not.toContain("dwell");
+    const params = (update.mock.calls[0]?.[1] ?? []) as unknown[];
+    // 被拒的 dwell 事件不得进入绑定参数：列名里的 dwell_time 不算，事件类型值才算。
+    expect(params).not.toContain("dwell");
+    expect(params).toContain("click");
   });
 
   // 测试点：不可见笔记的行为必须计入 rejected 且不写库。
