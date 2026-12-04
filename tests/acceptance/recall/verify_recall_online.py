@@ -49,6 +49,17 @@ EMBEDDING_DIM = 128
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
+def unwrap_envelope(body: Any) -> Any:
+    """去掉后端统一响应包裹 ``{code,message,data,timestamp}``。
+
+    业务接口（注册/登录/Feed）都走全局响应包裹，直接读顶层字段会拿不到 userId 这类业务键；
+    错误响应没有 data 键，原样返回，便于在断言信息里看到 code/message。
+    """
+    if isinstance(body, dict) and "data" in body and "code" in body:
+        return body["data"]
+    return body
+
+
 def request_json(
     method: str,
     url: str,
@@ -57,7 +68,7 @@ def request_json(
     token: str | None = None,
     timeout: float = 30.0,
 ) -> tuple[int, Any]:
-    """发一次 JSON 请求，返回 (状态码, 解析后的响应体)；非 2xx 也返回而不是抛错。"""
+    """发一次 JSON 请求，返回 (状态码, 解包后的响应体)；非 2xx 也返回而不是抛错。"""
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     headers = {"content-type": "application/json"}
     if token is not None:
@@ -68,11 +79,13 @@ def request_json(
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read().decode("utf-8")
-            return response.status, json.loads(body) if body else None
+            return response.status, unwrap_envelope(
+                json.loads(body) if body else None
+            )
     except urllib.error.HTTPError as error:
         body = error.read().decode("utf-8", errors="replace")
         try:
-            return error.code, json.loads(body) if body else None
+            return error.code, unwrap_envelope(json.loads(body) if body else None)
         except json.JSONDecodeError:
             return error.code, body
 
@@ -355,11 +368,12 @@ def assert_ann_respects_visibility(
     *,
     model_name: str,
     model_version: str,
-    user_id: int,
 ) -> int:
     """用与后端仓储同形的 ANN SQL 验证下架内容不会被召回。
 
-    步骤：随机挑一条已索引笔记置为 REJECTED → 跑 ANN 查询 → 断言不在结果里 → 恢复。
+    以一条空间内笔记向量作为查询点（item-to-item，与 `nearestNotesByUserSeed` 同形），
+    因此不依赖冒烟用户是否有用户向量：无论走用户向量还是种子近邻，可见性过滤都必须生效。
+    步骤：挑一条已索引笔记置为 REJECTED → 跑 ANN 查询 → 断言不在结果里 → 恢复。
     """
     connection = connect(dsn)
     try:
@@ -368,36 +382,51 @@ def assert_ann_respects_visibility(
                 """
                 SELECT note_id FROM note_embedding
                 WHERE model_name = %s AND model_version = %s
-                ORDER BY note_id LIMIT 1
+                ORDER BY note_id LIMIT 2
                 """,
                 (model_name, model_version),
             )
-            row = cursor.fetchone()
-            if row is None:
-                raise AssertionError("空间里没有可用于可见性验证的笔记")
-            hidden_note_id = int(row[0])
+            picked = [int(record[0]) for record in cursor.fetchall()]
+            if len(picked) < 2:
+                raise AssertionError("空间内可用笔记不足 2 条，无法验证可见性过滤")
+            hidden_note_id, seed_note_id = picked[0], picked[1]
 
             cursor.execute(
                 "UPDATE note SET status = 'REJECTED' WHERE id = %s", (hidden_note_id,)
             )
             ann_sql = """
-                SELECT ne.note_id, 1 - (ne.embedding <=> ue.embedding) AS similarity
-                FROM user_embedding ue
-                JOIN note_embedding ne
-                  ON ne.model_name = ue.model_name AND ne.model_version = ue.model_version
+                SELECT ne.note_id, 1 - (ne.embedding <=>
+                    (SELECT embedding FROM note_embedding
+                     WHERE note_id = %s AND model_name = %s AND model_version = %s)
+                ) AS similarity
+                FROM note_embedding ne
                 JOIN note n ON n.id = ne.note_id
-                WHERE ue.user_id = %s
-                  AND ue.model_name = %s AND ue.model_version = %s
+                WHERE ne.model_name = %s AND ne.model_version = %s
+                  AND ne.note_id <> %s
                   AND n.status = 'APPROVED' AND n.visibility = 'PUBLIC'
-                ORDER BY ne.embedding <=> ue.embedding, ne.note_id
+                ORDER BY ne.embedding <=>
+                    (SELECT embedding FROM note_embedding
+                     WHERE note_id = %s AND model_name = %s AND model_version = %s),
+                    ne.note_id
                 LIMIT 20
             """
             cursor.execute(
-                ann_sql, (user_id, model_name, model_version)
+                ann_sql,
+                (
+                    seed_note_id,
+                    model_name,
+                    model_version,
+                    model_name,
+                    model_version,
+                    seed_note_id,
+                    seed_note_id,
+                    model_name,
+                    model_version,
+                ),
             )
             matched = [int(record[0]) for record in cursor.fetchall()]
             if not matched:
-                raise AssertionError("ANN 查询没有返回任何候选，向量空间或用户向量不可用")
+                raise AssertionError("ANN 查询没有返回任何候选，向量空间不可用")
             if hidden_note_id in matched:
                 raise AssertionError(
                     f"下架笔记 {hidden_note_id} 仍被 ANN 召回，可见性过滤失效"
@@ -574,7 +603,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.dsn,
         model_name=args.model_name,
         model_version=args.model_version,
-        user_id=user_id,
     )
     feed = assert_feed_uses_vector_channel(api_base_url, token)
     assert_feed_items_are_visible(
