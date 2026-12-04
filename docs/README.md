@@ -75,20 +75,14 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 
 当前系统能返回推荐，但“返回到客户端”不等于“用户真实看见”。不能在 `GET /feed` 时直接把整页当曝光，否则会制造错误负样本。
 
-下一阶段按这个顺序完成：
+进度（run [47433741887](https://github.com/Yuanixx/04-----/actions/runs/47433741887) 全绿）：
 
-1. **定义曝光契约**
-   客户端只在卡片真正进入可视区域时上报；事件至少包含 `eventId`、`userId`、`noteId`、`sessionId`、`position`、`timestamp`、策略/模型版本。
-2. **保证幂等事实落库**
-   同一 `eventId` 重放不能重复增加曝光或行为计数；Kafka、Redis、PostgreSQL 的部分失败必须可补偿或安全重放。
-3. **完成行为归因**
-   点击、点赞、收藏、停留、评论、分享关联到对应曝光，在明确 attribution window 内生成一曝光一行的六目标标签。
-4. **生成 PIT 训练样本**
-   每条样本只能使用曝光发生前的特征，不能用未来互动、全量统计或验证段数据。
-5. **锁定模型制品**
-   bundle 记录数据 hash、模型 hash、特征契约和版本；后端只接受允许的模型/契约版本。
-6. **完成发布门禁**
-   离线分群指标通过后先 shadow，再 canary，人工审批后才能设置 `champion`。
+1. ✅ **曝光契约**：`POST /api/v1/feed/exposure`（必须登录，≤50 条/批）。事件含 `eventId`、`noteId`、`sessionId`、`position`，可选 `dwellMs`/`visibleRatio`；实验与桶位由服务端在落库时补齐，不信任客户端自报。
+2. ✅ **幂等事实落库**：`(user_id, event_id)` 唯一索引 + `ON CONFLICT DO NOTHING`；`source` 区分 `PAGE`（返回即候选）与 `CLIENT`（可视确认），训练只读 CLIENT。
+3. ✅ **行为归因**：`backend/scripts/export_training_events.py` 按「不晚于互动且最近一次 CLIENT 曝光、窗口 ≤86400s」归因；没有曝光前置的互动按类型丢弃并计数，不进入正样本。
+4. ✅ **PIT 训练样本**：`events.jsonl`/`notes.jsonl`/`manifest.json` 逐字节确定，接 `pit_join.py` 生成只用曝光前特征的样本；CI 断言同时存在 view 负样本与归因正标签。
+5. ⬜ **锁定模型制品**：bundle 记录数据 hash、模型 hash、特征契约和版本；后端只接受允许的模型/契约版本。
+6. ⬜ **完成发布门禁**：离线分群指标通过后先 shadow，再 canary，人工审批后才能设置 `champion`。
 
 完成标准：
 
