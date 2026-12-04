@@ -83,7 +83,7 @@ def _build_users(rng: random.Random, count: int) -> list[dict[str, Any]]:
         tags = rng.sample(TAG_POOL, k=rng.randint(3, 8))
         users.append(
             {
-                "user_id": f"u{index:05d}",
+                "user_id": index,
                 "preferred_categories": preferred,
                 "interest_tags": tags,
                 # 活跃度决定该用户在时间轴上的出现频率，长尾分布更接近真实社区。
@@ -113,7 +113,7 @@ def _build_notes(
         )
         notes.append(
             {
-                "note_id": f"n{index:05d}",
+                "note_id": index,
                 "category_id": category,
                 "tags": tags,
                 "author_id": rng.choice(candidates),
