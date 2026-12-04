@@ -99,6 +99,60 @@ jobs:
           print(f"pit samples={len(rows)} users={len(users)} ctr_positive={positive}")
           PY
 
+      - name: Build offline ItemCF similarity table
+        run: |
+          python ml/scripts/build_itemcf.py \
+            --interactions "$FIXTURE_DIR/interactions.csv" \
+            --out "$EVIDENCE_DIR/itemcf_similarity.json" \
+            --top-k 50 --min-coverage 0.6
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          payload = json.loads(
+              (Path(os.environ["EVIDENCE_DIR"]) / "itemcf_similarity.json").read_text(encoding="utf-8")
+          )
+          assert payload["schema"] == "itemcf-v1"
+          assert payload["stats"]["items"] > 0
+          assert payload["similarities"], "相似表为空"
+          sample = next(iter(payload["similarities"].values()))
+          assert all(len(pair) == 2 and pair[1] >= 0 for pair in sample)
+          ordered = [pair[1] for pair in sample]
+          assert ordered == sorted(ordered, reverse=True), "邻居必须按相似度降序"
+          print(
+              f"itemcf items={payload['stats']['items']} pairs={payload['stats']['pairs']} "
+              f"coverage={payload['quality']['item_coverage']}"
+          )
+          PY
+
+      - name: Feature and label drift report
+        run: |
+          python ml/scripts/pit_join.py \
+            --events "$FIXTURE_DIR/events.jsonl" \
+            --notes "$FIXTURE_DIR/notes.jsonl" \
+            --users "$FIXTURE_DIR/users.jsonl" \
+            --limit 3000 \
+            --out "$FIXTURE_DIR/pit_baseline.jsonl"
+          python ml/scripts/monitor_drift.py \
+            --baseline "$FIXTURE_DIR/pit_baseline.jsonl" \
+            --current "$FIXTURE_DIR/pit_samples.jsonl" \
+            --out "$EVIDENCE_DIR/drift_report.json"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report = json.loads(
+              (Path(os.environ["EVIDENCE_DIR"]) / "drift_report.json").read_text(encoding="utf-8")
+          )
+          assert report["schema"] == "drift-report-v1"
+          assert report["decision"] in {"pass", "warn", "fail"}
+          assert len(report["features"]) > 0
+          assert len(report["labels"]) == 6
+          print(f"drift decision={report['decision']} worst_psi={report['summary']['worst_psi']}")
+          PY
+
       - name: Train XGBoost coarse ranker
         run: |
           python ml/scripts/train_xgboost.py \
