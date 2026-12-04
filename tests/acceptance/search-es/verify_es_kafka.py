@@ -29,8 +29,9 @@ e. malformed_event_lands_in_dlq：往 note_created 投一条坏 JSON，search_in
    带 originalTopic/originalMessage/error 的信封（证明消费端 ack 前先持久化死信）；
 f. dlq_replay_after_poison_indexes：先投毒丸再投一条合法 DLQ 信封，ES 文档必须被重放补回——
    既证明重放复用原处理逻辑，也证明毒丸消息没有阻塞 DLQ 分区（否则后续消息永远饿死）；
-g. poison_event_parked：同一条毒丸消息重放达到上限后必须停放到 search_index_dlq_parked，
-   不再占用 DLQ 分区（对应 SearchIndexHandler.MAX_REPLAY_ATTEMPTS / DLQ_PARKED_TOPIC）。
+g. poison_event_parked：同一条毒丸消息必须离开 DLQ 分区、停放到 search_index_dlq_parked
+   （终态失败首次重放即停放，瞬时失败重试到上限才停放；对应 SearchIndexHandler 的
+   PermanentSearchEventError / MAX_REPLAY_ATTEMPTS / DLQ_PARKED_TOPIC）。
 """
 
 from __future__ import annotations
@@ -458,14 +459,14 @@ def verify(args: argparse.Namespace) -> int:
         replay_ok = replay_ok and indexed_b and delete_code in (200, 404)
     checker.record("dlq_replay_after_poison_indexes", replay_ok, replay_detail)
 
-    # g. 停放：同一条毒丸消息重放达到上限后必须离开 DLQ 分区，落到 parked topic。
+    # g. 停放：毒丸消息（报文本身非法，重投不可能成功）必须离开 DLQ 分区，落到 parked topic。
+    #    终态失败首次重放即停放，瞬时失败要重试到上限才停放，因此次数只断言落在 1..上限之间。
     def poison_parked() -> bool:
         envelope = find_envelope(kafka.envelopes(DLQ_PARKED_TOPIC), poison_created)
-        return (
-            envelope is not None
-            and envelope.get("parked") is True
-            and envelope.get("replayAttempts") == MAX_REPLAY_ATTEMPTS
-        )
+        if envelope is None or envelope.get("parked") is not True:
+            return False
+        attempts = envelope.get("replayAttempts")
+        return isinstance(attempts, int) and 1 <= attempts <= MAX_REPLAY_ATTEMPTS
 
     parked = wait_until(poison_parked, args.timeout, 1.0, "poison parked")
     parked_envelope = find_envelope(kafka.envelopes(DLQ_PARKED_TOPIC), poison_created)
@@ -475,7 +476,6 @@ def verify(args: argparse.Namespace) -> int:
         {
             "envelope": parked_envelope,
             "max_replay_attempts": MAX_REPLAY_ATTEMPTS,
-            "expected_attempts": MAX_REPLAY_ATTEMPTS,
         },
     )
 

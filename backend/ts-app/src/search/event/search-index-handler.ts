@@ -15,6 +15,13 @@ export interface SearchAcknowledgment {
   acknowledge(): void | Promise<void>;
 }
 
+/**
+ * 终态失败：事件内容本身非法（报文坏、noteId 不合法、状态不在白名单、信封主题不支持），
+ * 无论重投多少次都不可能成功。重放时直接停放到 parked topic，不再做退避重试；
+ * 与之相对的 DB/ES/broker 异常属于瞬时失败，按 replayAttempts 退避重投。
+ */
+export class PermanentSearchEventError extends Error {}
+
 /** loadNoteFromDb 原生 SQL 的行结构：列名保持 snake_case，与 SELECT 输出别名一一对应。 */
 interface NoteSnapshotRow {
   id: number;
@@ -100,7 +107,7 @@ export class SearchIndexHandler {
     // 第二步：提取并校验 noteId（JSON 里可能是字符串数字），非法值视为坏事件。
     const noteId = this.toLong(event.noteId);
     if (noteId == null || noteId <= 0) {
-      throw new Error("noteId must be a positive integer");
+      throw new PermanentSearchEventError("noteId must be a positive integer");
     }
 
     // 第三步：从数据库读取完整笔记信息（事件里只有 noteId，索引需要全量字段）；
@@ -143,7 +150,7 @@ export class SearchIndexHandler {
     const event = parseEventObject(message);
     const noteId = this.toLong(event.noteId);
     if (noteId == null || noteId <= 0) {
-      throw new Error("noteId must be a positive integer");
+      throw new PermanentSearchEventError("noteId must be a positive integer");
     }
     // 状态白名单校验：未知状态抛错，交由外层进 DLQ，避免坏事件误删有效索引。
     const status = this.requiredNoteStatus(event.status);
@@ -170,7 +177,8 @@ export class SearchIndexHandler {
    * 成功则 ack 推进 DLQ offset；失败时不把消息留在原地反复重投——那样单条毒丸消息会
    * 永久阻塞该分区、让后续可重放消息全部饿死——而是交给 {@link retryOrPark}：
    * 带 replayAttempts+1 退避重新入队，达到 {@code MAX_REPLAY_ATTEMPTS} 后停放到
-   * {@code search_index_dlq_parked}，两种分支都只有在 broker 确认后才 ack。
+   * {@code search_index_dlq_parked}；信封本身无法解析时直接停放。两种分支都只有在
+   * broker 确认后才 ack。
    */
   async replayFromDlq(
     message: string,
@@ -193,10 +201,14 @@ export class SearchIndexHandler {
         originalTopic !== "note_created" &&
         originalTopic !== "note_status_changed"
       ) {
-        throw new Error(`Unsupported original topic in DLQ: ${originalTopic}`);
+        throw new PermanentSearchEventError(
+          `Unsupported original topic in DLQ: ${originalTopic}`,
+        );
       }
       if (originalMessage.length === 0) {
-        throw new Error("DLQ message missing originalMessage");
+        throw new PermanentSearchEventError(
+          "DLQ message missing originalMessage",
+        );
       }
       // 第三段：按原始 topic 复用核心处理逻辑，重放与首次消费走完全相同的代码路径。
       if (originalTopic === "note_created") {
@@ -220,7 +232,8 @@ export class SearchIndexHandler {
 
   /**
    * 重放失败的收口：未达上限则退避后重新入队（移到队尾，不阻塞其他消息），
-   * 达到上限则停放到 {@code search_index_dlq_parked} 等待人工处理。
+   * 达到上限则停放到 {@code search_index_dlq_parked} 等待人工处理；信封本身无法解析时
+   * 直接停放（重投不会让它变好）。
    * 两种分支都必须先让 broker 确认新消息，再 ack 原消息；broker 不可用时保持未确认，
    * 由 Kafka 重投保证不丢。人工修复根因后重新投递时需把 replayAttempts 重置为 0。
    */
@@ -229,12 +242,16 @@ export class SearchIndexHandler {
     failure: unknown,
     acknowledgment: SearchAcknowledgment,
   ): Promise<void> {
-    // 信封可能本身已损坏：此时连 originalTopic 都取不到，按“原文即原始消息”停放，
-    // 保证毒丸消息仍可被人工看到，而不是永久占住 DLQ 分区。
+    // 信封可能本身已损坏：此时连 originalTopic 都取不到，按“原文即原始消息”直接停放——
+    // 连信封都解析不出来，重投多少次都不会变好，留在 DLQ 只会占住分区。
     const envelope = tryParseEventObject(message);
     const attempts = Math.max(0, this.toLong(envelope?.replayAttempts) ?? 0);
     const nextAttempts = attempts + 1;
-    const parked = nextAttempts >= SearchIndexHandler.MAX_REPLAY_ATTEMPTS;
+    // 终态失败立即停放；瞬时失败退避重投，达到上限同样停放。
+    const parked =
+      envelope == null ||
+      failure instanceof PermanentSearchEventError ||
+      nextAttempts >= SearchIndexHandler.MAX_REPLAY_ATTEMPTS;
     const record = {
       originalTopic:
         typeof envelope?.originalTopic === "string"
@@ -364,11 +381,11 @@ export class SearchIndexHandler {
     return parsed == null ? 0 : Math.max(0, parsed);
   }
 
-  /** 状态规范化：去空白并统一大写后比对白名单，未知状态抛错（事件将进入 DLQ）。 */
+  /** 状态规范化：去空白并统一大写后比对白名单，未知状态抛终态错误（事件将进入 DLQ）。 */
   private requiredNoteStatus(value: unknown): string {
     const status = value == null ? "" : String(value).trim().toUpperCase();
     if (!SearchIndexHandler.NOTE_STATUSES.has(status)) {
-      throw new Error(`Unsupported note status: ${value}`);
+      throw new PermanentSearchEventError(`Unsupported note status: ${value}`);
     }
     return status;
   }
@@ -408,7 +425,7 @@ export class SearchIndexHandler {
   }
 }
 
-/** 解析事件 JSON 并校验顶层必须是对象；解析失败或顶层为数组/原始值直接抛错进入 DLQ。 */
+/** 解析事件 JSON 并校验顶层必须是对象；解析失败或顶层为数组/原始值直接抛终态错误进入 DLQ。 */
 function parseEventObject(message: string): Record<string, unknown> {
   let parsed: unknown;
   try {
@@ -416,11 +433,11 @@ function parseEventObject(message: string): Record<string, unknown> {
     parsed = JSON.parse(message);
   } catch (err) {
     // cause 保留底层解析错误细节，外层只看到统一的 Malformed event JSON。
-    throw new Error("Malformed event JSON", { cause: err });
+    throw new PermanentSearchEventError("Malformed event JSON", { cause: err });
   }
   // 顶层必须是普通对象：null、数组、原始值都无法承载 noteId/status 字段。
   if (parsed == null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Event must be a JSON object");
+    throw new PermanentSearchEventError("Event must be a JSON object");
   }
   return parsed as Record<string, unknown>;
 }

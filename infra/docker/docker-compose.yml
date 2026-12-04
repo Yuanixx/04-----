@@ -102,17 +102,16 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
-    healthcheck:
-      test: ["CMD-SHELL", "echo ruok | nc -w 2 127.0.0.1 2181 | grep -q imok"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+    # 刻意不设 healthcheck：该镜像（UBI 基础）没有 nc，`echo ruok | nc` 探测必然失败，
+    # 会把 kafka 的 depends_on 门禁永久卡在 unhealthy。就绪判定交给 kafka 自己的
+    # `kafka-topics --list` 探测——broker 启动后会自行重试 ZK 连接，不需要外部等待。
 
   kafka:
     image: confluentinc/cp-kafka:7.6.0
     depends_on:
       zookeeper:
-        condition: service_healthy
+        # 只要 ZK 进程起来即可：kafka 自身会重试连接，健康判定由下面的 broker 探测负责。
+        condition: service_started
     ports:
       - "127.0.0.1:${KAFKA_PORT:-9092}:9092"
     environment:
