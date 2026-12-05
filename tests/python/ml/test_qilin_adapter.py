@@ -33,6 +33,7 @@ from scripts import baseline_data
 from scripts.baseline_data import (
     INTERACTION_COLUMNS,
     OPTIONAL_INTERACTION_LABEL_COLUMNS,
+    OPTIONAL_REQUEST_COLUMN,
     build_feature_frame,
     validate_interactions,
 )
@@ -152,7 +153,9 @@ def test_qilin_nested_shapes_preserve_actions_without_duplicate_views():
     rows = _qilin_frame_to_events(frame, "recommendation_train", quality)
     actual = pd.DataFrame.from_records(
         rows,
-        columns=INTERACTION_COLUMNS + OPTIONAL_INTERACTION_LABEL_COLUMNS,
+        columns=INTERACTION_COLUMNS
+        + [OPTIONAL_REQUEST_COLUMN]
+        + OPTIONAL_INTERACTION_LABEL_COLUMNS,
     )
 
     assert list(actual["event_type"]) == ["click", "collect", "dwell", "view", "click"]
@@ -204,11 +207,15 @@ def test_qilin_conversion_is_deterministic():
     )
     first = pd.DataFrame.from_records(
         _qilin_frame_to_events(frame, "recommendation_train", _quality()),
-        columns=INTERACTION_COLUMNS + OPTIONAL_INTERACTION_LABEL_COLUMNS,
+        columns=INTERACTION_COLUMNS
+        + [OPTIONAL_REQUEST_COLUMN]
+        + OPTIONAL_INTERACTION_LABEL_COLUMNS,
     )
     second = pd.DataFrame.from_records(
         _qilin_frame_to_events(frame, "recommendation_train", _quality()),
-        columns=INTERACTION_COLUMNS + OPTIONAL_INTERACTION_LABEL_COLUMNS,
+        columns=INTERACTION_COLUMNS
+        + [OPTIONAL_REQUEST_COLUMN]
+        + OPTIONAL_INTERACTION_LABEL_COLUMNS,
     )
     pd.testing.assert_frame_equal(first, second, check_exact=True)
 
@@ -445,10 +452,14 @@ def test_import_dataset_writes_qilin_quality_report(tmp_path):
     assert quality["adapter_quality"]["event_labels"] == 3
     assert (
         quality["stats"]["columns"]
-        == INTERACTION_COLUMNS + OPTIONAL_INTERACTION_LABEL_COLUMNS
+        == INTERACTION_COLUMNS
+        + [OPTIONAL_REQUEST_COLUMN]
+        + OPTIONAL_INTERACTION_LABEL_COLUMNS
     )
     assert artifact["outputs"]["quality_report"]["path"] == "dataset_quality.json"
     assert (
         artifact["outputs"]["interactions"]["columns"]
-        == INTERACTION_COLUMNS + OPTIONAL_INTERACTION_LABEL_COLUMNS
+        == INTERACTION_COLUMNS
+        + [OPTIONAL_REQUEST_COLUMN]
+        + OPTIONAL_INTERACTION_LABEL_COLUMNS
     )

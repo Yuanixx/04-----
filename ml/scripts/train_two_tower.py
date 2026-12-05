@@ -1,9 +1,18 @@
 """用 batch 内 softmax 训练双塔召回基线。
 
-默认温度固定为 0.07，导出向量按 128D pgvector 契约做 L2 归一化。同一 batch 的其他物品
-被当作负例；若多行共享相关物品会产生 false negative，本脚本不做修正。只有明确正反馈
-会组成塔间正例，未点击曝光只参与训练期统计。Torch 可选导入，但训练、评估和导出
-embedding 都需要它。
+默认温度固定为 0.07，导出向量按 128D pgvector 契约做 L2 归一化。默认配置沿用
+「同 batch 其他物品即负例 + 只拿明确正反馈当正例」的基线语义，未点击曝光只参与
+特征统计；要纠正曝光偏差必须显式打开下面三个开关：
+
+- ``--item-vocab all``：物品词表覆盖训练窗口内的全部笔记，而不是只有正反馈过的
+  笔记。否则「从没被互动过」的笔记永远没有向量，召回上限被人为压低。
+- ``--negative-mode exposure``（或 ``mixed``）：为每条正例采样同用户「曝光了但没
+  互动」的笔记当显式负例，比只用 batch 内负例更接近真实曝光分布。
+- ``--debias ips``：按位置检视概率的倒数给正例加权，减轻「排得靠前所以被点」的
+  位置偏差（见 ``exposure_bias`` 模块的识别假设）。
+
+评估同时给出列表级 ``ndcg@k`` / ``recall@k``（按用户+时间戳还原请求），不再只看
+行级命中率。Torch 可选导入，但训练、评估和导出 embedding 都需要它。
 """
 
 from __future__ import annotations
@@ -34,16 +43,19 @@ from scripts.baseline_data import (
     DEFAULT_VAL_RATIO,
     EMBEDDING_DIM,
     MetadataArgs,
+    OPTIONAL_INTERACTION_LABEL_COLUMNS,
     POSITIVE_EVENT_TYPES,
     build_baseline_artifacts,
     deterministic_split,
     load_or_create_interactions,
+    positive_mask,
     select_positive_interactions,
     time_based_split,
     validate_interactions,
     write_metadata,
 )
 from scripts.dataset_import import import_dataset
+from scripts.exposure_bias import estimate_propensity, ips_weights
 from scripts.mlflow_tracker import (
     tracked_run,
     log_artifact,
@@ -51,6 +63,7 @@ from scripts.mlflow_tracker import (
     log_model,
     log_params,
 )
+from scripts.ranking_metrics import slate_metrics
 
 
 # 基线常量会在适用时写入 artifact metadata，便于复现实验。
@@ -64,6 +77,12 @@ USER_FEAT_UNIQUE_NOTE_NORM = 500.0
 USER_FEAT_DWELL_NORM = 300.0
 NOTE_FEAT_EXPOSURE_NORM = 10000.0  # 笔记曝光数归一化分母
 NOTE_FEAT_UNIQUE_USER_NORM = 5000.0
+# 文本数量级保护：in_batch_softmax_loss 的加权平均在权重全零时不能除零。
+EPS = 1e-8
+
+ITEM_VOCAB_CHOICES = ("positive", "all")
+NEGATIVE_MODE_CHOICES = ("in_batch", "exposure", "mixed")
+DEBIAS_CHOICES = ("none", "ips")
 
 
 class EncodedInteractions(TypedDict):
@@ -79,6 +98,8 @@ class EncodedInteractions(TypedDict):
     all_note_features: np.ndarray
     data: pd.DataFrame
     positive_pairs: pd.DataFrame
+    pair_weights: np.ndarray
+    negative_ids: np.ndarray
 
 
 class EvaluationPairs(TypedDict):
@@ -171,18 +192,64 @@ if HAS_TORCH:
         user_vecs: torch.Tensor,
         note_vecs: torch.Tensor,
         temperature: float = TEMPERATURE,
+        weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """在 batch 相似度矩阵上计算交叉熵。
 
-        对角线配对是正例，其余位置是负例；重复或相关物品不会被 mask，因此该损失只代表
-        召回基线的近似目标。
+        对角线配对是正例，其余位置是负例；重复或相关物品不会被 mask。传入
+        ``weights`` 时按样本加权（IPS 纠偏就靠这里改变每条正例的贡献）。
         """
         logits = torch.mm(user_vecs, note_vecs.T) / temperature
         labels = torch.arange(len(user_vecs), dtype=torch.long, device=user_vecs.device)
-        return nn.CrossEntropyLoss()(logits, labels)
+        per_row = nn.functional.cross_entropy(logits, labels, reduction="none")
+        if weights is None:
+            return per_row.mean()
+        weights = weights.to(per_row.device, dtype=per_row.dtype)
+        return (per_row * weights).sum() / weights.sum().clamp_min(EPS)
+
+    def exposure_softmax_loss(
+        user_vecs: torch.Tensor,
+        positive_vecs: torch.Tensor,
+        negative_vecs: torch.Tensor,
+        negative_mask: torch.Tensor,
+        temperature: float = TEMPERATURE,
+        weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """把「同用户曝光负例」拼进候选集后计算 softmax 交叉熵。
+
+        Args:
+            user_vecs: ``[B, D]`` 用户向量。
+            positive_vecs: ``[B, D]`` 正例笔记向量。
+            negative_vecs: ``[B, K, D]`` 每条正例的显式负例向量。
+            negative_mask: ``[B, K]`` bool，False 表示该位置是补齐用的无效负例。
+            temperature: softmax 温度。
+            weights: ``[B]`` 样本权重，None 表示等权。
+
+        Returns:
+            torch.Tensor: 标量损失。
+
+        Note:
+            候选列 = B 个正例 + B*K 个负例。第 i 行的目标是第 i 个正例；其它行的
+            正例和全部负例都是负类。无效负例列被压到极小 logit，等价于不参与。
+        """
+        batch = positive_vecs.size(0)
+        flat_negatives = negative_vecs.reshape(batch * negative_vecs.size(1), -1)
+        candidates = torch.cat([positive_vecs, flat_negatives], dim=0)
+        logits = torch.mm(user_vecs, candidates.T) / temperature
+        if negative_vecs.size(1):
+            padded = ~negative_mask.reshape(-1).to(torch.bool)
+            if bool(padded.any()):
+                invalid_columns = batch + torch.nonzero(padded, as_tuple=False).flatten()
+                logits[:, invalid_columns] = -1e4
+        labels = torch.arange(batch, dtype=torch.long, device=user_vecs.device)
+        per_row = nn.functional.cross_entropy(logits, labels, reduction="none")
+        if weights is None:
+            return per_row.mean()
+        weights = weights.to(per_row.device, dtype=per_row.dtype)
+        return (per_row * weights).sum() / weights.sum().clamp_min(EPS)
 
     class InteractionDataset(torch.utils.data.Dataset):
-        """交互数据集，返回用户 id、用户特征、笔记 id、笔记特征。"""
+        """交互数据集，返回用户/笔记的 id、特征、样本权重与显式负例索引。"""
 
         def __init__(self, encoded: EncodedInteractions):
             """将编码后的 numpy/列表特征转换为 PyTorch 张量。"""
@@ -194,6 +261,10 @@ if HAS_TORCH:
             self.note_feats = torch.tensor(
                 encoded["note_features"], dtype=torch.float32
             )
+            self.weights = torch.tensor(encoded["pair_weights"], dtype=torch.float32)
+            self.negative_ids = torch.tensor(
+                encoded["negative_ids"], dtype=torch.long
+            ).reshape(len(self.user_ids), -1)
 
         def __len__(self) -> int:
             """返回交互样本数。"""
@@ -201,13 +272,15 @@ if HAS_TORCH:
 
         def __getitem__(
             self, idx: int
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            """按索引返回一条用户和笔记的 id/特征四元组。"""
+        ) -> tuple[torch.Tensor, ...]:
+            """按索引返回一条样本的全部张量字段。"""
             return (
                 self.user_ids[idx],
                 self.user_feats[idx],
                 self.note_ids[idx],
                 self.note_feats[idx],
+                self.weights[idx],
+                self.negative_ids[idx],
             )
 
 
@@ -225,6 +298,36 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument(
+        "--item-vocab",
+        choices=ITEM_VOCAB_CHOICES,
+        default="positive",
+        help="物品词表口径；all 表示训练窗口内曝光过的笔记都进词表",
+    )
+    parser.add_argument(
+        "--negative-mode",
+        choices=NEGATIVE_MODE_CHOICES,
+        default="in_batch",
+        help="负例来源；exposure/mixed 需要 --item-vocab all",
+    )
+    parser.add_argument(
+        "--negatives-per-positive",
+        type=int,
+        default=1,
+        help="每条正例采样几个同用户曝光负例",
+    )
+    parser.add_argument(
+        "--min-item-exposures",
+        type=int,
+        default=1,
+        help="物品最少曝光数；低于它的笔记不进词表（all 口径建议 5）",
+    )
+    parser.add_argument(
+        "--debias",
+        choices=DEBIAS_CHOICES,
+        default="none",
+        help="ips 表示按位置检视概率的倒数加权正例",
+    )
     parser.add_argument("--smoke-test", action="store_true", help="跑冒烟测试")
     return parser.parse_args(argv)
 
@@ -267,6 +370,10 @@ def load_data(args: argparse.Namespace) -> tuple[pd.DataFrame, str, bool]:
 def encode_interactions(
     interactions: pd.DataFrame,
     positive_pairs: pd.DataFrame | None = None,
+    *,
+    item_vocab: str = "positive",
+    pair_weights: np.ndarray | None = None,
+    min_item_exposures: int = 1,
 ) -> EncodedInteractions:
     """用训练段统计构造特征，并把其中的正反馈编码成模型训练配对。
 
@@ -274,17 +381,25 @@ def encode_interactions(
         interactions: 规范交互 DataFrame，提供特征统计与词表来源。
         positive_pairs: 可选的显式正例对；None 时从交互中按共享召回
             正例语义（排除 view）自动选取。
+        item_vocab: ``positive`` 只把正反馈过的笔记放进物品词表（旧基线口径）；
+            ``all`` 把训练窗口内所有曝光过的笔记都放进词表，避免「没被互动过
+            的笔记永远没有向量」。线上召回需要后者。
+        pair_weights: 与正例对一一对应的样本权重；None 表示等权。
+        min_item_exposures: 物品最少曝光数；低于它的笔记不进词表（``item_vocab=all``
+            时尤其重要：Qilin 有一半笔记只曝光过一次，全量词表会让 embedding 表
+            和优化器状态膨胀十倍，却学不出可用向量）。
 
     Returns:
         EncodedInteractions: 含双侧 ID 映射、特征矩阵、正例对索引与
             原始数据的编码结果字典。
 
     Raises:
-        ValueError: 明确正反馈不足 2 条——view 曝光不能作为双塔正例。
+        ValueError: 明确正反馈不足 2 条（view 曝光不能作为双塔正例）、物品
+            词表口径未知、或权重长度与正例对不一致。
 
     Note:
-        词表按排序后顺序构建，保证跨 run 一致；未出现在正例中的笔记
-        不进入 note 词表（防止未点击曝光成为对角线正例）。
+        词表按排序后顺序构建，保证跨 run 一致；``positive`` 口径下未出现在
+        正例中的笔记不进入词表（防止未点击曝光成为对角线正例）。
     """
     data = validate_interactions(interactions, min_rows=1)
     pairs = select_positive_interactions(
@@ -292,9 +407,39 @@ def encode_interactions(
     )
     if len(pairs) < 2:
         raise ValueError("双塔训练至少需要 2 条明确正反馈，view 曝光不能作为正例")
+    if item_vocab not in ITEM_VOCAB_CHOICES:
+        raise ValueError(
+            f"item_vocab 必须是 {ITEM_VOCAB_CHOICES} 之一，实际 {item_vocab!r}"
+        )
+
+    if pair_weights is None:
+        weights = np.ones(len(pairs), dtype=np.float64)
+    else:
+        weights = np.asarray(pair_weights, dtype=np.float64)
+        if weights.shape[0] != len(pairs):
+            raise ValueError(
+                f"pair_weights 长度 {weights.shape[0]} 与正例对 {len(pairs)} 不一致"
+            )
+        weights = np.clip(weights, EPS, None)
+
+    if item_vocab == "all":
+        note_values = sorted(data["note_id"].astype(str).unique())
+    else:
+        note_values = sorted(pairs["note_id"].astype(str).unique())
+
+    if min_item_exposures > 1:
+        exposure_counts = data["note_id"].astype(str).value_counts()
+        keep = set(exposure_counts[exposure_counts >= min_item_exposures].index)
+        note_values = [value for value in note_values if value in keep]
+        keep_mask = pairs["note_id"].astype(str).isin(keep).to_numpy()
+        pairs = pairs.loc[keep_mask].reset_index(drop=True)
+        weights = weights[keep_mask]
+        if len(pairs) < 2:
+            raise ValueError(
+                f"按 min_item_exposures={min_item_exposures} 剪枝后正例不足 2 条"
+            )
 
     user_values = sorted(pairs["user_id"].astype(str).unique())
-    note_values = sorted(pairs["note_id"].astype(str).unique())
     user_to_idx = {v: i for i, v in enumerate(user_values)}
     note_to_idx = {v: i for i, v in enumerate(note_values)}
 
@@ -342,7 +487,67 @@ def encode_interactions(
         "all_note_features": note_feats,
         "data": data,
         "positive_pairs": pairs,
+        "pair_weights": weights,
+        # 负例由 build_exposure_negatives 在选定 --negative-mode 后填充；
+        # 默认空二维数组表示「只用 batch 内负例」。
+        "negative_ids": np.zeros((len(pairs), 0), dtype=np.int64),
     }
+
+
+def build_exposure_negatives(
+    data: pd.DataFrame,
+    encoded: EncodedInteractions,
+    *,
+    negatives_per_positive: int = 1,
+    seed: int = DEFAULT_SEED,
+) -> np.ndarray:
+    """为每条正例采样同用户「曝光未互动」的笔记作为显式负例。
+
+    为什么不用随机全库负例：随机负例大多是用户根本不可能看到的笔记，模型只需学会
+    「热门 vs 冷门」就能把它们分开，学不到细粒度偏好。曝光负例来自同一个用户的真实
+    候选集，与正例同分布，梯度更有信息量。
+
+    Args:
+        data: 训练段交互表（含曝光负例行）。
+        encoded: :func:`encode_interactions` 的输出，提供词表与正例对。
+        negatives_per_positive: 每条正例采几个负例；0 表示不采。
+        seed: 采样随机种子，保证同一数据与参数下可复现。
+
+    Returns:
+        np.ndarray: 形状 ``[len(正例对), negatives_per_positive]`` 的笔记索引；
+        某用户没有曝光负例时该行填 -1，由训练循环 mask 掉，不参与损失。
+
+    Raises:
+        ValueError: 负例数为负。
+    """
+    if negatives_per_positive < 0:
+        raise ValueError("negatives_per_positive 不能为负")
+    pairs = encoded["positive_pairs"]
+    if negatives_per_positive == 0 or len(pairs) == 0:
+        return np.full((len(pairs), max(negatives_per_positive, 0)), -1, dtype=np.int64)
+
+    mask = positive_mask(data)
+    negatives = data.loc[~mask]
+    note_index = encoded["note_to_idx"]
+    negative_by_user: dict[str, np.ndarray] = {}
+    if len(negatives):
+        for user_id, group in negatives.groupby(negatives["user_id"].astype(str)):
+            mapped = group["note_id"].astype(str).map(note_index).dropna()
+            if len(mapped):
+                negative_by_user[str(user_id)] = mapped.to_numpy(dtype=np.int64)
+
+    pair_users = pairs["user_id"].astype(str).to_numpy()
+    result = np.full((len(pairs), negatives_per_positive), -1, dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    # 按用户分组采样：用户数量级远小于正例数，循环用户的成本可以接受。
+    for user_id in np.unique(pair_users):
+        rows = np.flatnonzero(pair_users == user_id)
+        pool = negative_by_user.get(str(user_id))
+        if pool is None or len(pool) == 0:
+            continue
+        picks = rng.integers(0, len(pool), size=(len(rows), negatives_per_positive))
+        result[rows] = pool[picks]
+    return result
 
 
 def encode_evaluation_pairs(
@@ -381,40 +586,188 @@ if HAS_TORCH:
         loader: torch.utils.data.DataLoader,
         optimizer: torch.optim.Optimizer,
         device: torch.device,
+        *,
+        negative_mode: str = "in_batch",
+        all_note_feats: torch.Tensor | None = None,
     ) -> float:
-        """执行一个训练 epoch 的 batch 内 softmax 对比学习。
+        """执行一个训练 epoch 的对比学习。
 
         Args:
             model: 双塔模型。
-            loader: 产出 (user_ids, user_feats, note_ids, note_feats) 的加载器。
+            loader: 产出 (用户 id、用户特征、笔记 id、笔记特征、权重、负例索引) 的加载器。
             optimizer: 参数更新器。
             device: 训练设备。
+            negative_mode: ``in_batch`` 只用 batch 内负例；``exposure`` 只用显式
+                曝光负例；``mixed`` 两者各占一半。
+            all_note_feats: 物品特征全量表，``exposure``/``mixed`` 时按负例索引
+                取值；``in_batch`` 模式可为 None。
 
         Returns:
             float: 本 epoch 平均 loss；无 batch 时返回 0.0。
 
+        Raises:
+            ValueError: 需要显式负例却没有提供物品特征表。
+
         Note:
             副作用：更新模型参数；梯度清零/反传都在本函数内完成。
         """
+        if negative_mode != "in_batch" and all_note_feats is None:
+            raise ValueError("exposure/mixed 负例模式必须提供 all_note_feats")
         model.train()
         total_loss = 0.0
         batches = 0
-        for user_ids, user_feats, note_ids, note_feats in loader:
+        for user_ids, user_feats, note_ids, note_feats, weights, neg_ids in loader:
             user_ids = user_ids.to(device)
             user_feats = user_feats.to(device)
             note_ids = note_ids.to(device)
             note_feats = note_feats.to(device)
+            weights = weights.to(device)
+            neg_ids = neg_ids.to(device)
 
             optimizer.zero_grad()
             user_vecs = model.forward_user(user_ids, user_feats)
             note_vecs = model.forward_note(note_ids, note_feats)
-            loss = in_batch_softmax_loss(user_vecs, note_vecs)
+            loss = in_batch_softmax_loss(user_vecs, note_vecs, weights=weights)
+
+            if negative_mode != "in_batch" and neg_ids.size(1):
+                valid = neg_ids >= 0
+                if bool(valid.any()):
+                    safe_ids = neg_ids.clamp_min(0)
+                    gathered = all_note_feats[safe_ids]
+                    negative_vecs = model.forward_note(
+                        safe_ids.reshape(-1), gathered.reshape(-1, gathered.size(-1))
+                    ).reshape(user_vecs.size(0), neg_ids.size(1), -1)
+                    exposure_loss = exposure_softmax_loss(
+                        user_vecs,
+                        note_vecs,
+                        negative_vecs,
+                        valid,
+                        weights=weights,
+                    )
+                    loss = (
+                        exposure_loss
+                        if negative_mode == "exposure"
+                        else 0.5 * (loss + exposure_loss)
+                    )
+
             loss.backward()
             optimizer.step()
 
-            total_loss += loss.item()
+            total_loss += float(loss.item())
             batches += 1
         return total_loss / max(batches, 1)
+
+    def _slate_evaluation(
+        model: TwoTower,
+        encoded: EncodedInteractions,
+        validation_data: pd.DataFrame,
+        device: torch.device,
+        k: int = 10,
+    ) -> dict[str, float]:
+        """把验证段曝光还原成请求，计算列表级 NDCG@K / Recall@K。
+
+        与行级命中率的区别：同一请求内的曝光互相比较，衡量的是「排序把用户真正
+        互动的笔记排到多前」，更接近线上消费方式。冷启动用户/笔记（训练词表里
+        没有）无法打分，按行丢弃并回报比例，不伪造成 0 分。
+        """
+        label_column = (
+            "label_ctr" if "label_ctr" in validation_data.columns else None
+        )
+        frame = validation_data.copy()
+        user_index = frame["user_id"].astype(str).map(encoded["user_to_idx"])
+        note_index = frame["note_id"].astype(str).map(encoded["note_to_idx"])
+        known = user_index.notna() & note_index.notna()
+        if not bool(known.any()):
+            return {
+                "scored_rows": 0.0,
+                "known_row_ratio": 0.0,
+                "evaluated": 0.0,
+                "ndcg@10": 0.0,
+                "recall@10": 0.0,
+                "coverage@10": 0.0,
+            }
+
+        frame = frame.loc[known].reset_index(drop=True)
+        user_index = user_index.loc[known].to_numpy(dtype=np.int64)
+        note_index = note_index.loc[known].to_numpy(dtype=np.int64)
+        if label_column is None:
+            frame["label_ctr"] = (
+                frame["event_type"].astype(str).eq("click").astype(np.float64)
+            )
+
+        model.eval()
+        note_vectors = _note_vectors(model, encoded, device)
+        scores = np.zeros(len(frame), dtype=np.float64)
+        with torch.no_grad():
+            for start in range(0, len(frame), EVAL_BATCH_SIZE):
+                end = start + EVAL_BATCH_SIZE
+                user_tensor = torch.as_tensor(
+                    user_index[start:end], dtype=torch.long, device=device
+                )
+                user_feats = torch.as_tensor(
+                    encoded["all_user_features"][user_index[start:end]],
+                    dtype=torch.float32,
+                    device=device,
+                )
+                note_tensor = torch.as_tensor(
+                    note_index[start:end], dtype=torch.long, device=device
+                )
+                user_vecs = model.forward_user(user_tensor, user_feats)
+                note_vecs = note_vectors[note_tensor]
+                scores[start:end] = (
+                    (user_vecs * note_vecs).sum(dim=1).cpu().numpy()
+                )
+
+        frame["score"] = scores
+        # 有 request_id 就按真实请求分组；否则退回 (用户, 时间戳) 的近似。
+        # Qilin 的 request_timestamp 是逐物品交互时间，退回近似会把一次请求拆成
+        # 多组、把指标算成「成对比较」，因此适配器能提供请求键时必须用它。
+        group_columns = (
+            ("request_id",) if "request_id" in frame.columns else ("user_id", "timestamp")
+        )
+        # 验证段一个正例都没有时列表指标无定义：合成 smoke 数据的事件循环很容易
+        # 让最后一段全是 view。这里显式返回 0 并把 evaluated=False 带出去，真实
+        # 数据训练在 main 里会把它升级成硬失败，避免「指标 0」被当成效果差。
+        if not bool((frame[label_column or "label_ctr"].to_numpy() > 0).any()):
+            return {
+                "scored_rows": float(len(frame)),
+                "known_row_ratio": float(known.mean()),
+                "evaluated": 0.0,
+                "ndcg@10": 0.0,
+                "recall@10": 0.0,
+                "coverage@10": 0.0,
+            }
+        metrics = slate_metrics(
+            frame,
+            score_column="score",
+            label_column=label_column or "label_ctr",
+            group_columns=group_columns,
+            k_values=(k,),
+        )
+        metrics["scored_rows"] = float(len(frame))
+        metrics["known_row_ratio"] = float(known.mean())
+        metrics["evaluated"] = 1.0
+        return {key: float(value) for key, value in metrics.items()}
+
+    def _note_vectors(
+        model: TwoTower, encoded: EncodedInteractions, device: torch.device
+    ) -> torch.Tensor:
+        """分批算全量物品向量，避免一次前向把显存/内存打满。"""
+        vectors: list[torch.Tensor] = []
+        total_notes = len(encoded["note_to_idx"])
+        with torch.no_grad():
+            for start in range(0, total_notes, EVAL_BATCH_SIZE * 8):
+                end = min(start + EVAL_BATCH_SIZE * 8, total_notes)
+                ids = torch.arange(start, end, dtype=torch.long, device=device)
+                feats = torch.as_tensor(
+                    encoded["all_note_features"][start:end],
+                    dtype=torch.float32,
+                    device=device,
+                )
+                vectors.append(model.forward_note(ids, feats))
+        if not vectors:
+            return torch.zeros((0, EMBEDDING_DIM), device=device)
+        return torch.cat(vectors, dim=0)
 
     def _hitrate_at_k(
         model: TwoTower,
@@ -546,7 +899,43 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     train_data = data.iloc[train_idx].reset_index(drop=True)
     validation_data = data.iloc[val_idx].reset_index(drop=True)
-    encoded = encode_interactions(train_data)
+
+    if args.negative_mode != "in_batch" and args.item_vocab != "all":
+        raise ValueError(
+            "exposure/mixed 负例来自曝光表，必须配合 --item-vocab all；"
+            "否则未互动的笔记不在词表里，负例会被全部丢弃"
+        )
+
+    # 位置偏差模型只在训练段拟合，避免把验证段的展示策略泄漏进训练。
+    propensity_report: dict[str, object] | None = None
+    pair_weights: np.ndarray | None = None
+    if args.debias == "ips":
+        propensity = estimate_propensity(train_data)
+        weights_full = ips_weights(train_data, propensity)
+        pair_weights = weights_full[positive_mask(train_data)]
+        propensity_report = propensity.to_report()
+        print(
+            "位置偏差："
+            f"global_ctr={propensity.global_ctr:.4f} "
+            f"propensity(1)={propensity.propensity_for(1):.3f} "
+            f"propensity(深位)={propensity.propensity_for(propensity.max_position):.3f}"
+        )
+
+    encoded = encode_interactions(
+        train_data,
+        item_vocab=args.item_vocab,
+        pair_weights=pair_weights,
+        min_item_exposures=args.min_item_exposures,
+    )
+    if args.negative_mode != "in_batch":
+        encoded["negative_ids"] = build_exposure_negatives(
+            train_data,
+            encoded,
+            negatives_per_positive=args.negatives_per_positive,
+            seed=args.seed,
+        )
+        coverage = float((encoded["negative_ids"] >= 0).any(axis=1).mean())
+        print(f"曝光负例覆盖：{coverage:.3f} 的正例至少有一条同用户负例")
     evaluation = encode_evaluation_pairs(validation_data, encoded)
 
     dataset = InteractionDataset(encoded)
@@ -585,23 +974,51 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "temperature": TEMPERATURE,
                 "dataset_id": dataset_id,
                 "synthetic_smoke_only": smoke_test,
+                "item_vocab": args.item_vocab,
+                "negative_mode": args.negative_mode,
+                "negatives_per_positive": args.negatives_per_positive,
+                "debias": args.debias,
             }
         )
 
+        all_note_feats_tensor = (
+            torch.as_tensor(
+                encoded["all_note_features"], dtype=torch.float32, device=device
+            )
+            if args.negative_mode != "in_batch"
+            else None
+        )
         last_loss = 0.0
         for epoch in range(args.epochs):
-            last_loss = _train_one_epoch(model, train_loader, optimizer, device)
+            last_loss = _train_one_epoch(
+                model,
+                train_loader,
+                optimizer,
+                device,
+                negative_mode=args.negative_mode,
+                all_note_feats=all_note_feats_tensor,
+            )
             print(f"Epoch {epoch + 1}/{args.epochs} - 损失: {last_loss:.4f}")
             log_metrics({"train_loss": last_loss}, step=epoch)
 
         hit_rate = _hitrate_at_k(model, encoded, evaluation, device, k=10)
+        slate = _slate_evaluation(model, encoded, validation_data, device, k=10)
+        if not smoke_test and float(slate.get("evaluated", 0.0)) < 0.5:
+            raise ValueError(
+                "验证段没有可评估的正例，列表级指标无定义；"
+                "请检查时间切分边界与标签口径，不要用 0 指标冒充训练结果"
+            )
         metrics = {
             "train_loss": float(last_loss),
             "hit_rate_at_10": float(hit_rate),
+            "ndcg_at_10": float(slate.get("ndcg@10", 0.0)),
+            "recall_at_10": float(slate.get("recall@10", 0.0)),
+            "slate_coverage_at_10": float(slate.get("coverage@10", 0.0)),
             "validation_rows": float(len(validation_data)),
             "validation_positive_rows": float(evaluation["total_positive_rows"]),
             "validation_known_positive_rows": float(evaluation["known_rows"]),
         }
+        log_metrics({key: value for key, value in metrics.items()})
 
         user_emb_path, note_emb_path = _export_embeddings(
             model, encoded, args.output_dir, device
@@ -663,6 +1080,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "num_items": len(encoded["note_to_idx"]),
                     "embedding_dim": args.embedding_dim,
                     "temperature": TEMPERATURE,
+                    "item_vocab": args.item_vocab,
+                    "negative_mode": args.negative_mode,
+                    "negatives_per_positive": args.negatives_per_positive,
+                    "debias": args.debias,
+                    "position_bias": propensity_report,
                 },
                 quality={
                     "synthetic": bool(smoke_test),
@@ -678,6 +1100,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "lr": args.lr,
                     "embedding_dim": args.embedding_dim,
                     "temperature": TEMPERATURE,
+                    "item_vocab": args.item_vocab,
+                    "negative_mode": args.negative_mode,
+                    "negatives_per_positive": args.negatives_per_positive,
+                    "debias": args.debias,
                 },
             )
         )

@@ -91,6 +91,34 @@ jobs:
           python scripts/train_two_tower.py --smoke-test --min-rows 128 --epochs 1 --batch-size 64 --output-dir /tmp/recsys-two-tower
           python scripts/train_dcnv2.py --smoke-test --min-rows 128 --epochs 1 --batch-size 64 --output-dir /tmp/recsys-dcnv2
           test -s /tmp/recsys-dcnv2/dcnv2_model.onnx
+      - name: Exposure-aware training contract
+        env:
+          PYTHONPATH: ${{ github.workspace }}/ml
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python scripts/train_two_tower.py --smoke-test --min-rows 400 --epochs 1 --batch-size 64 \
+            --item-vocab all --negative-mode mixed --negatives-per-positive 2 --debias ips \
+            --output-dir /tmp/recsys-two-tower-deep
+          python scripts/train_dcnv2.py --smoke-test --min-rows 200 --epochs 1 --batch-size 64 \
+            --debias ips --output-dir /tmp/recsys-dcnv2-deep
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          tower = json.loads(Path("/tmp/recsys-two-tower-deep/artifact_metadata.json").read_text())
+          stats = tower["stats"]
+          assert stats["item_vocab"] == "all", stats
+          assert stats["negative_mode"] == "mixed", stats
+          assert stats["debias"] == "ips", stats
+          assert stats["position_bias"]["positions"], "缺少位置偏差报告"
+          assert "ndcg_at_10" in tower["metrics"], tower["metrics"]
+          assert "recall_at_10" in tower["metrics"], tower["metrics"]
+
+          dcn = json.loads(Path("/tmp/recsys-dcnv2-deep/artifact_metadata.json").read_text())
+          assert dcn["config"]["debias"] == "ips", dcn["config"]
+          assert "ndcg_at_10" in dcn["metrics"], dcn["metrics"]
+          print("exposure-aware training contract ok")
+          PY
       - name: Build and verify the CPU serving image
         env:
           PYTHONPATH: ${{ github.workspace }}/ml

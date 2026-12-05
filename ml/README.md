@@ -36,14 +36,34 @@ python scripts/train_svd.py --smoke-test --output-dir /tmp/test_svd
 ### 3. 训练DCN-V2精排模型（需要torch）
 ```bash
 python scripts/train_dcnv2.py --smoke-test --epochs 3 --output-dir /tmp/test_dcnv2
+# 曝光感知：按位置检视概率倒数给曝光加权（需要 position 列）
+python scripts/train_dcnv2.py --interactions <csv> --dataset-id qilin/recommendation-v1 \
+  --debias ips --epochs 3 --output-dir models/dcnv2_qilin
 ```
-输出500维精排模型，导出ONNX格式给serving用。
+输出500维精排模型，导出ONNX格式给serving用。评估同时给出六目标 AUC、CTR 头的
+`ndcg@10` / `recall@10` / `coverage@10`（验证段存在可评估正例时才算，否则非 smoke
+训练直接失败，避免用 0 指标冒充效果）。
 
 ### 4. 训练双塔召回模型（需要torch）
 ```bash
+# 基线：只用明确正反馈 + batch 内负例
 python scripts/train_two_tower.py --smoke-test --epochs 3 --output-dir /tmp/test_two_tower
+
+# 曝光感知：全量物品词表 + 同用户曝光负例 + 位置偏差 IPS 加权
+python scripts/train_two_tower.py \
+  --interactions <DATASETS_DIR>/Qilin/normalized/recommendation-v1/interactions.csv \
+  --dataset-id qilin/recommendation-v1 \
+  --item-vocab all --min-item-exposures 5 \
+  --negative-mode mixed --negatives-per-positive 2 \
+  --debias ips --epochs 2 --batch-size 1024 --output-dir models/two_tower_qilin
 ```
-输出128维embedding，in-batch softmax训练，温度系数0.07。
+默认仍是「只正例 + batch 内负例」的旧基线口径，三个开关都要显式打开才会改变目标：
+- `--item-vocab all`：训练窗口内曝光过的笔记都进词表（未互动笔记也有向量）；
+- `--negative-mode exposure|mixed`：按用户采样「曝光未互动」的笔记当显式负例；
+- `--debias ips`：按位置检视概率倒数加权，减轻位置偏差。
+
+训练的 `artifact_metadata.json` 会同时记录 `ndcg@10` / `recall@10` / `coverage@10`
+（按 `request_id` 还原请求；无该列时才退回 `(user_id, timestamp)`）和位置偏差报告。
 
 ### 5. 启动推理服务
 ```bash

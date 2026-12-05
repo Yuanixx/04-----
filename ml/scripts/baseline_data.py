@@ -133,6 +133,12 @@ OPTIONAL_INTERACTION_LABEL_COLUMNS = [
     "label_share",
 ]
 
+# 可选请求标识。列表级指标（NDCG@K/Recall@K）必须在「同一次请求的曝光」内部排序；
+# 用 (user_id, timestamp) 近似会把同一用户同一秒的多次请求混成一片，Qilin 里
+# request_timestamp 实际是逐物品的交互时间、并不可靠，因此适配器能给出 request_idx
+# 时必须把它带出来，作为唯一可靠的 slate 键。
+OPTIONAL_REQUEST_COLUMN = "request_id"
+
 # 物料/Embedding 列契约
 ITEM_COLUMNS = [
     "source_platform",
@@ -518,21 +524,44 @@ def validate_interactions(
             )
         df[col] = df[col].astype(np.float32)
 
-    return df.loc[:, INTERACTION_COLUMNS + optional_labels]
+    optional_columns: list[str] = []
+    if OPTIONAL_REQUEST_COLUMN in df.columns:
+        # 请求 ID 统一成字符串，避免整数/浮点混写让 groupby 把同一请求拆成两组。
+        df[OPTIONAL_REQUEST_COLUMN] = df[OPTIONAL_REQUEST_COLUMN].astype(str)
+        blank = df[OPTIONAL_REQUEST_COLUMN].str.strip().eq("")
+        if blank.any():
+            raise ValueError("request_id 存在空值；要么整列缺失，要么逐行给出请求标识")
+        optional_columns.append(OPTIONAL_REQUEST_COLUMN)
+
+    return df.loc[:, INTERACTION_COLUMNS + optional_columns + optional_labels]
+
+
+def positive_mask(interactions: pd.DataFrame) -> np.ndarray:
+    """返回与行对齐的布尔数组：True 表示该曝光包含明确正反馈。
+
+    判定口径与召回训练一致：``event_type`` 命中 POSITIVE_EVENT_TYPES，或任一
+    ``label_*`` 列为 1。`select_positive_interactions` 与本函数共用这份逻辑，
+    避免「筛选正例」和「采样曝光负例」两处口径漂移。
+    """
+    # pandas 3 的 to_numpy() 返回只读视图，直接 |= 会抛「output array is read-only」，
+    # 因此显式 copy 成可写布尔数组。
+    mask = interactions["event_type"].isin(list(POSITIVE_EVENT_TYPES)).to_numpy(
+        dtype=bool, copy=True
+    )
+    label_columns = [
+        column
+        for column in OPTIONAL_INTERACTION_LABEL_COLUMNS
+        if column in interactions.columns
+    ]
+    if label_columns:
+        mask |= interactions[label_columns].max(axis=1).to_numpy() > 0
+    return mask
 
 
 def select_positive_interactions(interactions: pd.DataFrame) -> pd.DataFrame:
     """筛选召回训练的明确正反馈；未点击曝光只保留为统计和负样本事实。"""
     data = validate_interactions(interactions, min_rows=1)
-    positive = data["event_type"].isin(list(POSITIVE_EVENT_TYPES))
-    label_columns = [
-        column
-        for column in OPTIONAL_INTERACTION_LABEL_COLUMNS
-        if column in data.columns
-    ]
-    if label_columns:
-        positive |= data[label_columns].max(axis=1).gt(0)
-    return data.loc[positive].reset_index(drop=True)
+    return data.loc[positive_mask(data)].reset_index(drop=True)
 
 
 def load_or_create_interactions(
@@ -1484,7 +1513,9 @@ def _create_synthetic_smoke_interactions(min_rows: int, seed: int) -> pd.DataFra
     for idx in range(row_count):
         user_id = 1 + ((idx + seed) % user_count)
         note_id = 1000 + ((idx * 7 + seed * 3) % item_count)
-        event_type = event_cycle[(idx * 5 + seed) % len(event_cycle)]
+        # 必须逐行轮转事件类型：早先写成 (idx*5+seed)%len 时，5 与 10 不互质，
+        # 只会命中两种事件，smoke 数据里一半训练路径（多目标、IPS）等于没被覆盖。
+        event_type = event_cycle[(idx + seed) % len(event_cycle)]
         dwell_time = float(
             ((idx * 13 + seed) % 90)
             + (

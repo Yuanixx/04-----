@@ -51,14 +51,15 @@ describe("NoteService outbox integration", () => {
       db as never,
       { enqueue } as unknown as SearchOutboxService,
     );
-    return { service, enqueue, trx, savedNote };
+    return { service, enqueue, trx, db, savedNote };
   }
 
-  // 测试点：note_created 必须写进业务事务句柄，且 key 用 noteId（同笔记分区有序）。
-  // 预置：仓储 save 返回 id=55；步骤：createNote；预期：一次 enqueue，topic=note_created，
-  // executor 就是事务对象而不是连接池。
+  // 测试点：note_created 必须写进业务事务句柄，随后的状态事件走连接池独立补记。
+  // 预置：仓储 save 返回 id=55；步骤：createNote；预期：共两次 enqueue——
+  // 第一次 executor 是事务对象、topic=note_created、key=noteId；第二次 executor
+  // 是 db、topic=note_status_changed。两条事件分属不同事务边界，混用会丢索引。
   it("enqueues note_created with the business transaction", async () => {
-    const { service, enqueue, trx } = createService();
+    const { service, enqueue, trx, db } = createService();
 
     const note = await service.createNote(
       7,
@@ -71,7 +72,7 @@ describe("NoteService outbox integration", () => {
     );
 
     expect(note.id).toBe(55);
-    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledTimes(2);
     const [executor, event] = enqueue.mock.calls[0] as [
       unknown,
       { topic: string; messageKey: string; aggregateId: number },
@@ -80,6 +81,13 @@ describe("NoteService outbox integration", () => {
     expect(event.topic).toBe("note_created");
     expect(event.messageKey).toBe("55");
     expect(event.aggregateId).toBe(55);
+    const [statusExecutor, statusEvent] = enqueue.mock.calls[1] as [
+      unknown,
+      { topic: string; messageKey: string; aggregateId: number },
+    ];
+    expect(statusExecutor).toBe(db);
+    expect(statusEvent.topic).toBe("note_status_changed");
+    expect(statusEvent.aggregateId).toBe(55);
   });
 
   // 测试点：补记的 status 事件写失败时，发布请求仍然成功返回笔记。

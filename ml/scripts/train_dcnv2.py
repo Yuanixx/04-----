@@ -52,6 +52,8 @@ from scripts.baseline_data import (
     write_metadata,
 )
 from scripts.dataset_import import import_dataset
+from scripts.exposure_bias import estimate_propensity, ips_weights
+from scripts.ranking_metrics import slate_metrics
 from scripts.mlflow_tracker import (
     tracked_run,
     log_artifact,
@@ -162,11 +164,14 @@ if HAS_TORCH:
             super().__init__()
             self.task_weights = task_weights
 
-        def forward(self, pred, target):
+        def forward(self, pred, target, sample_weight=None):
             """计算六目标加权二元交叉熵并返回任务均值。
 
             ``pred`` 与 ``target`` 均为 ``[batch, 6]``；仅正样本项使用任务权重，概率先按
             ``DCNV2_POSITIVE_EPS`` 裁剪，避免 ``log(0)`` 产生非有限梯度。
+
+            ``sample_weight`` 为 ``[batch]`` 的逐曝光权重（IPS 纠偏）：每个任务的
+            损失按该任务权重和归一到加权均值，保证学习率不随权重尺度漂移。
             """
             loss = 0.0
             eps = DCNV2_POSITIVE_EPS
@@ -175,7 +180,11 @@ if HAS_TORCH:
                 t = target[:, i]
                 # 只给正样本项乘任务权重，负样本项保持原始 BCE 权重。
                 bce = -(w * t * torch.log(p) + (1 - t) * torch.log(1 - p))
-                loss += bce.mean()
+                if sample_weight is None:
+                    loss += bce.mean()
+                else:
+                    weights = sample_weight.to(bce.device, dtype=bce.dtype)
+                    loss += (bce * weights).sum() / weights.sum().clamp_min(1e-8)
             return loss / len(self.task_weights)
 
     class DCNV2OnnxWrapper(nn.Module):
@@ -206,15 +215,22 @@ if HAS_TORCH:
     def train_epoch(model, loader, optimizer, criterion, device):
         """执行一个优化器 epoch，返回未加权的平均 batch loss。
 
-        loader 提供 ``[batch, 500]`` 特征和六目标标签；函数只更新传入模型/优化器，不写模型文件。
+        loader 提供 ``[batch, 500]`` 特征、六目标标签，可选第三项为逐样本权重
+        （IPS 纠偏）；函数只更新传入模型/优化器，不写模型文件。
         """
         model.train()
         total_loss = 0.0
-        for features, labels in loader:
+        for batch in loader:
+            if len(batch) == 3:
+                features, labels, sample_weight = batch
+                sample_weight = sample_weight.to(device)
+            else:
+                features, labels = batch
+                sample_weight = None
             features, labels = features.to(device), labels.to(device)
             optimizer.zero_grad()
             preds = model(features)
-            loss = criterion(preds, labels)
+            loss = criterion(preds, labels, sample_weight=sample_weight)
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
@@ -225,7 +241,7 @@ if HAS_TORCH:
 
         Args:
             model: 已加载权重的 DCN-V2 模型。
-            loader: 批量数据加载器。
+            loader: 批量数据加载器（可含逐样本权重，评估时忽略）。
             device: 推理设备（cpu/cuda）。
 
         Returns:
@@ -236,7 +252,8 @@ if HAS_TORCH:
         all_preds = []
         all_labels = []
         with torch.no_grad():
-            for features, labels in loader:
+            for batch in loader:
+                features, labels = batch[0], batch[1]
                 features = features.to(device)
                 preds = model(features).cpu().numpy()
                 all_preds.append(preds)
@@ -255,6 +272,56 @@ if HAS_TORCH:
         metrics["auc_mean"] = float(np.mean(list(metrics.values())))
         return metrics
 
+    def evaluate_slates(
+        model,
+        x,
+        interactions: pd.DataFrame,
+        val_idx: np.ndarray,
+        device,
+        batch_size: int = 512,
+        k: int = 10,
+    ) -> dict[str, float]:
+        """在验证段曝光上按请求计算列表级指标（用 CTR 头打分）。
+
+        为什么精排也要看 NDCG：AUC 只保证「点击样本分数高于非点击」，不保证一次
+        请求里的前几条是对的。这里复用与召回相同的 ``slate_metrics``，请求键优先
+        用 ``request_id``，缺失时才退回 (user_id, timestamp)。
+        """
+        model.eval()
+        scores = np.zeros(len(val_idx), dtype=np.float64)
+        with torch.no_grad():
+            for start in range(0, len(val_idx), batch_size):
+                chunk = val_idx[start : start + batch_size]
+                feats = x[chunk].to(device)
+                preds = model(feats).cpu().numpy()
+                scores[start : start + len(chunk)] = preds[:, 0]
+
+        frame = interactions.iloc[val_idx].reset_index(drop=True).copy()
+        frame["score"] = scores
+        if "label_ctr" not in frame.columns:
+            frame["label_ctr"] = (
+                frame["event_type"].astype(str).eq("click").astype(np.float64)
+            )
+        if not bool((frame["label_ctr"].to_numpy(dtype=np.float64) > 0).any()):
+            return {
+                "evaluated": 0.0,
+                "ndcg@10": 0.0,
+                "recall@10": 0.0,
+                "coverage@10": 0.0,
+            }
+        group_columns = (
+            ("request_id",) if "request_id" in frame.columns else ("user_id", "timestamp")
+        )
+        metrics = slate_metrics(
+            frame,
+            score_column="score",
+            label_column="label_ctr",
+            group_columns=group_columns,
+            k_values=(k,),
+        )
+        metrics["evaluated"] = 1.0
+        return {key: float(value) for key, value in metrics.items()}
+
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     """解析命令行参数。"""
@@ -269,6 +336,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument(
+        "--debias",
+        choices=("none", "ips"),
+        default="none",
+        help="ips 表示按位置检视概率的倒数给曝光加权，减轻位置偏差",
+    )
     parser.add_argument("--smoke-test", action="store_true", help="跑冒烟测试")
     return parser.parse_args(argv)
 
@@ -356,11 +429,13 @@ def build_dataloaders(
     batch_size: int,
     seed: int,
     allow_deterministic_fallback: bool = False,
+    weights=None,
 ):
     """构造训练/验证 DataLoader，并返回写入 metadata 的精确切分策略。
 
     默认只接受时间切分；只有调用方明确允许且时间切分抛错时才使用 deterministic smoke
     回退。训练 loader 使用 seeded generator，保证同一输入和 seed 的 shuffle 可复现。
+    传入 ``weights`` 时 DataLoader 额外产出逐样本权重，训练期用于 IPS 纠偏。
     """
     split_strategy = "time_based_80_20"
     try:
@@ -375,7 +450,14 @@ def build_dataloaders(
         )
         split_strategy = "deterministic_smoke"
 
-    dataset = torch.utils.data.TensorDataset(x, y)
+    if weights is None:
+        dataset = torch.utils.data.TensorDataset(x, y)
+    else:
+        if len(weights) != len(x):
+            raise ValueError(
+                f"样本权重长度 {len(weights)} 与特征行数 {len(x)} 不一致"
+            )
+        dataset = torch.utils.data.TensorDataset(x, y, weights)
     generator = torch.Generator().manual_seed(seed)
     train_loader = torch.utils.data.DataLoader(
         torch.utils.data.Subset(dataset, train_idx.tolist()),
@@ -492,6 +574,7 @@ def export_model(
                 "task_weights": DCNV2_TASK_WEIGHTS,
                 "ctr_label_contract": "click_or_label_ctr",
                 "feature_statistics_scope": "pre_cutoff_training_rows",
+                "debias": getattr(args, "debias", "none"),
             },
             feature_contract_version=FINE_CONTRACT_VERSION,
         )
@@ -534,6 +617,21 @@ def main(argv: Sequence[str] | None = None):
         data,
         feature_stats_source=data.iloc[feature_train_idx],
     )
+
+    # 位置偏差只在训练段拟合，权重再套到全表（验证段只用于评估，不参与梯度）。
+    weights_tensor = None
+    propensity_report: dict | None = None
+    if args.debias == "ips":
+        propensity = estimate_propensity(data.iloc[feature_train_idx])
+        propensity_report = propensity.to_report()
+        weights_array = ips_weights(data, propensity)
+        weights_tensor = torch.tensor(weights_array, dtype=torch.float32)
+        print(
+            f"位置偏差：global_ctr={propensity.global_ctr:.4f} "
+            f"propensity(1)={propensity.propensity_for(1):.3f} "
+            f"propensity(深位)={propensity.propensity_for(propensity.max_position):.3f}"
+        )
+
     train_loader, val_loader, train_idx, val_idx, split_strategy = build_dataloaders(
         x,
         y,
@@ -541,6 +639,7 @@ def main(argv: Sequence[str] | None = None):
         args.batch_size,
         args.seed,
         allow_deterministic_fallback=smoke_test,
+        weights=weights_tensor,
     )
     if not np.array_equal(train_idx, feature_train_idx):
         raise RuntimeError("Feature-statistics split does not match the training split")
@@ -593,16 +692,32 @@ def main(argv: Sequence[str] | None = None):
                 "model": "DCN-V2",
                 "dataset_id": dataset_id,
                 "synthetic_smoke_only": smoke_test,
+                "debias": args.debias,
             }
         )
 
         for epoch in range(args.epochs):
             train_loss = train_epoch(model, train_loader, optimizer, criterion, device)
             last_metrics = evaluate(model, val_loader, device)
+            slate = evaluate_slates(model, x, data, val_idx, device)
+            last_metrics.update(
+                {
+                    "ndcg_at_10": slate["ndcg@10"],
+                    "recall_at_10": slate["recall@10"],
+                    "slate_coverage_at_10": slate["coverage@10"],
+                }
+            )
             print(
-                f"Epoch {epoch + 1}/{args.epochs} - 损失: {train_loss:.4f}, 平均 AUC: {last_metrics['auc_mean']:.4f}"
+                f"Epoch {epoch + 1}/{args.epochs} - 损失: {train_loss:.4f}, "
+                f"平均 AUC: {last_metrics['auc_mean']:.4f}, "
+                f"NDCG@10: {slate['ndcg@10']:.4f}"
             )
             log_metrics({"train_loss": train_loss, **last_metrics}, step=epoch)
+
+        if not smoke_test and float(slate.get("evaluated", 0.0)) < 0.5:
+            raise RuntimeError(
+                "验证段没有可评估的正例，NDCG/Recall 无定义；不要用 0 指标冒充训练结果"
+            )
 
         if device.type == "cuda":
             torch.cuda.synchronize(device)
@@ -612,6 +727,8 @@ def main(argv: Sequence[str] | None = None):
             {
                 "training_device": str(device),
                 "training_seconds": float(training_seconds),
+                "debias": args.debias,
+                "position_bias": propensity_report,
                 "peak_cuda_memory_bytes": (
                     int(torch.cuda.max_memory_allocated(device))
                     if device.type == "cuda"

@@ -24,6 +24,7 @@ import pandas as pd
 from scripts.baseline_data import (
     INTERACTION_COLUMNS,
     OPTIONAL_INTERACTION_LABEL_COLUMNS,
+    OPTIONAL_REQUEST_COLUMN,
     DWELL_POSITIVE_SECONDS,
     MAX_DWELL_SECONDS_KUAIRAND,
     MAX_DWELL_SECONDS_KUAIREC,
@@ -963,6 +964,14 @@ def _qilin_frame_to_events(
         if not details:
             quality["requests_without_results"] += 1
             continue
+        # 请求级唯一键：Qilin 的 request_timestamp 实际是逐物品交互时间（同一请求内
+        # 也会不同），不能当 slate 键；request_idx 才是发布方给的请求编号。
+        raw_request_idx = row.get("request_idx")
+        request_id = (
+            f"{split}:{int(raw_request_idx)}"
+            if raw_request_idx is not None and str(raw_request_idx).strip() != ""
+            else f"{split}:{uid}:{request_timestamp}"
+        )
 
         # dict 插入顺序稳定保留发布方排名；同一请求内重复 note ID 合并成一次曝光，
         # 既能保留多个动作标签，也不会额外生成一条重复 view。
@@ -1089,6 +1098,7 @@ def _qilin_frame_to_events(
                     "",
                     "",
                     "",
+                    request_id,
                     *labels,
                 )
             )
@@ -1166,7 +1176,9 @@ def _import_qilin_xhs_with_quality(
         raise ValueError("Qilin parquet 里没找到交互数据")
     result = pd.DataFrame.from_records(
         rows,
-        columns=INTERACTION_COLUMNS + OPTIONAL_INTERACTION_LABEL_COLUMNS,
+        columns=INTERACTION_COLUMNS
+        + [OPTIONAL_REQUEST_COLUMN]
+        + OPTIONAL_INTERACTION_LABEL_COLUMNS,
     )
     quality["num_users"] = int(result["user_id"].nunique())
     quality["num_notes"] = int(result["note_id"].nunique())
