@@ -13,6 +13,7 @@ import { AdminConfigService } from "./admin-config.service";
 import { AdminDashboardService } from "./admin-dashboard.service";
 import { AdminExperimentService } from "./admin-experiment.service";
 import { AdminNoteService } from "./admin-note.service";
+import { AdminOutboxService, OutboxStats } from "./admin-outbox.service";
 import { AdminUserMutationService } from "./admin-user-mutation.service";
 import { AdminUserPersonaService } from "./admin-user-persona.service";
 import { AdminUserQueryService } from "./admin-user-query.service";
@@ -33,6 +34,7 @@ export class AdminService {
     private readonly userPersonaService: AdminUserPersonaService,
     private readonly userMutationService: AdminUserMutationService,
     private readonly noteService: AdminNoteService,
+    private readonly outboxService: AdminOutboxService,
   ) {}
 
   /** 转发：读取 Redis 中的当前生效配置（全部 section）。 */
@@ -91,6 +93,21 @@ export class AdminService {
   /** 转发：把指定用户手动分配进某实验组（运营白名单场景）。 */
   assignExperiment(experimentName: string, userId: number): Promise<string> {
     return this.experimentService.assignExperiment(experimentName, userId);
+  }
+
+  /** 转发：读取搜索事件 outbox 的积压统计与最近失败事件。 */
+  getOutboxStats(): Promise<OutboxStats> {
+    return this.outboxService.getStats();
+  }
+
+  /** 转发：重投单条失败事件，返回实际重置行数（0 表示不存在或不是 FAILED）。 */
+  retryOutboxEvent(id: number): Promise<number> {
+    return this.outboxService.retry(id);
+  }
+
+  /** 转发：批量重投最早的失败事件，返回重置行数。 */
+  retryFailedOutboxEvents(limit?: number): Promise<number> {
+    return this.outboxService.retryFailed(limit);
   }
 
   /** 转发：分页读取审核任务，可按状态过滤（与笔记列表同款 "all" 哨兵约定）。 */

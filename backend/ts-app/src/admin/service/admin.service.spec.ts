@@ -8,6 +8,7 @@ import { AdminConfigService } from "./admin-config.service";
 import { AdminDashboardService } from "./admin-dashboard.service";
 import { AdminExperimentService } from "./admin-experiment.service";
 import { AdminNoteService } from "./admin-note.service";
+import { AdminOutboxService } from "./admin-outbox.service";
 import { AdminService } from "./admin.service";
 import { AdminUserMutationService } from "./admin-user-mutation.service";
 import { AdminUserPersonaService } from "./admin-user-persona.service";
@@ -64,6 +65,8 @@ describe("AdminService", () => {
       new AdminUserPersonaService(redis as unknown as RedisClient, executor),
       mutationService,
       noteService,
+      // outbox 运维面只做统计/重投，本用例不覆盖其行为，用真实实例挂载即可。
+      new AdminOutboxService(executor),
     );
   });
 

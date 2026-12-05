@@ -77,6 +77,14 @@ export interface AuditQueueStats {
   realtimePending: number | null;
 }
 
+/** 搜索事件 outbox 的积压统计：三态计数 + 最近失败明细。 */
+export interface OutboxStats {
+  pending: number;
+  published: number;
+  failed: number;
+  recentFailures: Array<Record<string, unknown>>;
+}
+
 /** 与后端分页接口一致的通用结果结构。 */
 export interface PageResult<T> {
   items: T[];
@@ -379,6 +387,16 @@ export const adminApi = {
 
   getAuditStats(): Promise<AuditQueueStats> {
     return client.get<AuditQueueStats>("/admin/audit/queue/stats");
+  },
+
+  /** 搜索事件 outbox 的积压统计（只读）。 */
+  getOutboxStats(): Promise<OutboxStats> {
+    return client.get<OutboxStats>("/admin/outbox/stats");
+  },
+
+  /** 批量重投最早的失败事件，返回实际重置的事件数。 */
+  retryFailedOutbox(limit = 100): Promise<number> {
+    return client.post<number>(`/admin/outbox/retry-failed?limit=${limit}`, {});
   },
 
   getConfig(): Promise<JsonObject> {

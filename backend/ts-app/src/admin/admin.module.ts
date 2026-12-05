@@ -10,6 +10,7 @@ import { AdminConfigService } from "./service/admin-config.service";
 import { AdminDashboardService } from "./service/admin-dashboard.service";
 import { AdminExperimentService } from "./service/admin-experiment.service";
 import { AdminNoteService } from "./service/admin-note.service";
+import { AdminOutboxService } from "./service/admin-outbox.service";
 import { AdminService } from "./service/admin.service";
 import { AdminUserMutationService } from "./service/admin-user-mutation.service";
 import { AdminUserPersonaService } from "./service/admin-user-persona.service";
@@ -45,6 +46,8 @@ import { AdminUserQueryService } from "./service/admin-user-query.service";
     AdminUserPersonaService,
     // 笔记管理：分页查询、状态变更与 note_status_changed 事件。
     AdminNoteService,
+    // outbox 运维面：积压统计与失败重投（relay 停放后的恢复入口）。
+    AdminOutboxService,
   ],
   // 仅导出 facade：模块外只见 AdminService，内部 service 保持封装。
   exports: [AdminService],

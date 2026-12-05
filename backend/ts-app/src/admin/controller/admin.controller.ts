@@ -20,6 +20,7 @@ import { Roles } from "../../common/decorators/roles.decorator";
 import { BusinessException } from "../../common/exceptions/business-exception";
 import type { AdminUserDetailResponse } from "../dto/admin-user-detail.response";
 import type { AdminUserPageResponse } from "../dto/admin-user-page.response";
+import type { OutboxStats } from "../service/admin-outbox.service";
 import { AdminUserStatusRequest } from "../dto/admin-user-status.request";
 import { AdminUserUpdateRequest } from "../dto/admin-user-update.request";
 import type { UserPersonaResponse } from "../dto/user-persona.response";
@@ -115,6 +116,28 @@ export class AdminController {
     @Query("userId") userId: string,
   ): Promise<string> {
     return this.adminService.assignExperiment(id, Number(userId));
+  }
+
+  /** 搜索事件 outbox 的积压统计：各状态计数与最近失败明细。 */
+  @Get("outbox/stats")
+  getOutboxStats(): Promise<OutboxStats> {
+    return this.adminService.getOutboxStats();
+  }
+
+  /** 重投单条失败事件；返回重置行数，0 表示该 id 不存在或不在 FAILED 状态。 */
+  @Post("outbox/:id/retry")
+  @ApiMessage("事件已重新入队")
+  retryOutboxEvent(@Param("id", ParseIntPipe) id: number): Promise<number> {
+    return this.adminService.retryOutboxEvent(id);
+  }
+
+  /** 批量重投最早的失败事件（默认上限 100），返回重置行数。 */
+  @Post("outbox/retry-failed")
+  @ApiMessage("失败事件已批量重新入队")
+  retryFailedOutboxEvents(@Query("limit") limit?: string): Promise<number> {
+    return this.adminService.retryFailedOutboxEvents(
+      limit == null || limit === "" ? undefined : Number(limit),
+    );
   }
 
   /** 分页查审核任务，可按 status 过滤，按创建时间倒序。 */

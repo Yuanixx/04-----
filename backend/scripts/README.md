@@ -91,6 +91,7 @@ python build_embeddings.py
 | `build_embeddings.py` | 旧版 TF-IDF Redis 用户向量诊断，不写 pgvector | 本地诊断 |
 | `reindex_es.py` | ES 索引重建；`--recreate` 会删除并重建索引 | 同步 PG note 到 Elasticsearch |
 | `reconcile_es.py` | ES 索引对账：报告 missing/stale/orphan，`--apply` 修复、`--prune` 删孤儿；默认 dry-run | 索引与 PG 最终一致性巡检 |
+| `cleanup_media_orphans.py` | 本地媒体双向孤儿：磁盘无引用文件（超宽限期才删）与库内失效引用；默认只报告 | 媒体存储运维 |
 | `verify_data_health.py` | 只读检查 PostgreSQL、Redis 与最低数据可用性 | 本地健康检查 |
 | `../../tests/acceptance/api/verify_api_acceptance.py` | Java API 角色、状态、并发和存储黑盒验收 | 集成验收 |
 | `../../tests/python/backend-scripts/` | 不连接外部服务的 pytest 单元测试 | CI / 本地回归 |
