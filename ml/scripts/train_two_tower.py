@@ -14,6 +14,10 @@
   logit 减去 ``log q``，抑制高频物品因为在 batch 里被反复当负例而被压得过低。
 - ``--export-min-positives``：导出时剔除训练窗口内正反馈次数不足 N 次的物品，
   避免零反馈物品占据召回候选。默认 0 表示不过滤。
+- ``--export-include-cold-items``：导出阶段额外为「输入数据里出现、但不在训练
+  词表」的笔记算向量（训练段特征 + 未训练的随机 ID embedding），把「物理上不
+  可召回」变成「可召回」。这只补覆盖率，不承诺排序质量，见
+  :func:`export_cold_note_selection`。
 
 评估同时给出列表级 ``ndcg@k`` / ``recall@k``（按用户+时间戳还原请求），不再只看
 行级命中率。Torch 可选导入，但训练、评估和导出 embedding 都需要它。
@@ -543,6 +547,14 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="导出时剔除训练窗口内正反馈次数低于该值的物品；0 表示不过滤",
     )
     parser.add_argument(
+        "--export-include-cold-items",
+        action="store_true",
+        help=(
+            "额外为输入数据里出现但不在训练词表的笔记导出向量（补召回覆盖率）；"
+            "这些向量来自训练段特征 + 未训练的随机 ID embedding，排序质量无保证"
+        ),
+    )
+    parser.add_argument(
         "--skip-baseline-tables",
         action="store_true",
         help="跳过 baseline_tables 生成（百万行真实数据下 500 维特征帧写入很慢）",
@@ -858,6 +870,55 @@ def export_note_selection(
     return kept_indices, exported_mapping, int(vocab_size - len(kept_indices))
 
 
+def export_cold_note_selection(
+    encoded: EncodedInteractions,
+    interactions: pd.DataFrame,
+    *,
+    min_positives: int = 0,
+) -> tuple[list[str], np.ndarray]:
+    """挑出「输入数据里出现、但不在训练词表」的笔记，并按训练段特征排好序。
+
+    Qilin 上有 62% 的验证段正反馈物品因为训练窗口曝光太少而不在词表里，物理上
+    不可召回。笔记塔是特征驱动的，这类物品即使没有 ID embedding 也能前向出向量，
+    所以导出时可以把它们追加进候选集。
+
+    Args:
+        encoded: :func:`encode_interactions` 的输出，提供训练词表与训练段数据。
+        interactions: 全量输入交互表（训练段 + 验证段），冷物品的候选来源。只用它
+            的 ``note_id``，标签不参与任何统计，因此不构成验证段泄漏。
+        min_positives: 与 ``--export-min-positives`` 对齐的导出门槛；``> 0`` 时
+            冷物品的正反馈次数必然是 0，直接返回空——否则等于把刚被该门槛剔除的
+            零反馈物品又悄悄放回候选集。
+
+    Returns:
+        tuple[list[str], np.ndarray]: (按 ``note_id`` 升序的冷物品 id 列表,
+        ``[len(冷物品), NOTE_FEAT_DIM]`` float32 特征矩阵)。特征由
+        ``build_note_features(encoded["data"], ...)`` 给出：训练段完全没有该物品
+        的行时，计数维度是 0、转化率维度退到全局先验，与词表里其他零曝光物品
+        同口径，这是预期行为，不另造特征。
+
+    Note:
+        冷物品没有参与过训练，导出时只能给一个**未经训练的随机 ID embedding**
+        （见 ``_export_embeddings``）。因此这些向量只能保证物品「能被检索到」，
+        不保证「能被排到前面」：训练段零曝光的冷物品只剩一个随机方向，排序质量
+        可能很差。另外它们进过训练窗口后再导出，向量会整体变化，在线索引需要
+        按 bundle 版本刷新，不能沿用旧缓存。
+    """
+    if min_positives < 0:
+        raise ValueError(f"export_min_positives 不能为负，实际 {min_positives}")
+    if min_positives > 0:
+        return [], np.zeros((0, NOTE_FEAT_DIM), dtype=np.float32)
+    known = set(encoded["note_to_idx"])
+    present = sorted(
+        {str(value) for value in interactions["note_id"].astype(str).unique()}
+    )
+    cold_values = [value for value in present if value not in known]
+    if not cold_values:
+        return [], np.zeros((0, NOTE_FEAT_DIM), dtype=np.float32)
+    features = build_note_features(encoded["data"], cold_values)
+    return cold_values, np.asarray(features, dtype=np.float32)
+
+
 if HAS_TORCH:
 
     def _train_one_epoch(
@@ -1134,12 +1195,58 @@ if HAS_TORCH:
                     total += 1
         return hits / max(total, 1)
 
+    def _untrained_note_vectors(
+        model: TwoTower,
+        features: np.ndarray,
+        device: torch.device,
+        seed: int,
+    ) -> np.ndarray:
+        """用「未训练的随机 ID embedding」给冷物品前向出向量。
+
+        Args:
+            model: 训练完成的双塔模型（只借笔记塔与 BatchNorm 的运行统计）。
+            features: ``[N, NOTE_FEAT_DIM]`` 冷物品侧特征。
+            device: 推理设备。
+            seed: 随机 ID embedding 的种子，保证同一 run 重复导出得到同样结果。
+
+        Returns:
+            np.ndarray: ``[N, embedding_dim]`` float32，单位 L2 范数，与
+            ``forward_note`` 的输出口径一致。
+
+        Note:
+            冷物品没有进过优化器，给它做 ``nn.Embedding`` 的行是不存在也拿不到的；
+            这里显式抽一组 ``N(0,1)`` 噪声当作「初始化后从未更新」的 embedding，
+            不假装它被训练过，也不改动模型的 ``note_emb`` 参数表。用独立
+            ``torch.Generator`` 而不是全局 RNG，导出失败重试或重复导出都不会扰动
+            训练期随机状态。噪声按 ``features`` 的行序抽取，因此同一次导出内是一一
+            对应的；冷物品集合变化时（多一个或少一个）随机行会整体平移，这是「未
+            训练 embedding」的固有含义，不是 bug。质量提醒：特征接近 0 的冷物品
+            几乎只剩这个随机方向，向量只提升覆盖率，不提升排序。
+        """
+        if len(features) == 0:
+            return np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
+        generator = torch.Generator().manual_seed(int(seed))
+        # 在 CPU 上抽样再搬到目标设备：CUDA Generator 的随机流与 CPU 不同，
+        # 固定 CPU 才能让同一 seed 在两种设备上导出同样的向量。
+        cold_embedding = torch.randn(
+            len(features), EMBEDDING_DIM, generator=generator
+        ).to(device)
+        model.eval()
+        with torch.no_grad():
+            note_feats = torch.as_tensor(features, dtype=torch.float32, device=device)
+            out = model.note_tower(torch.cat([cold_embedding, note_feats], dim=1))
+            return (
+                nn.functional.normalize(out, p=2, dim=1).cpu().numpy().astype(np.float32)
+            )
+
     def _export_embeddings(
         model: TwoTower,
         encoded: EncodedInteractions,
         output_dir: Path,
         device: torch.device,
         note_indices: np.ndarray | None = None,
+        extra_note_features: np.ndarray | None = None,
+        extra_seed: int = DEFAULT_SEED,
     ) -> tuple[Path, Path]:
         """导出用户和笔记 embedding 为 npy 文件，给召回服务用。
 
@@ -1150,20 +1257,30 @@ if HAS_TORCH:
             device: 推理设备。
             note_indices: 需要导出的原词表下标（升序）；None 表示导出全部物品。
                 传 :func:`export_note_selection` 的返回值即可做候选门控。
+            extra_note_features: ``[N, NOTE_FEAT_DIM]`` 追加在词表物品之后的冷物品
+                特征（``export_cold_note_selection`` 的返回值）；None 或空数组表示
+                不追加，导出内容与旧实现逐位一致。
+            extra_seed: 冷物品随机 ID embedding 的种子，同一 seed 下导出确定。
 
         Returns:
             tuple[Path, Path]: (user_embeddings.npy 路径, note_embeddings.npy
-            路径)；行序与 ``note_indices`` 顺序一致（默认即词表索引），供
-            pgvector 按索引写入。
+            路径)；行序为 ``note_indices`` 顺序（默认即词表索引）、其后按传入顺序
+            接冷物品行，供 pgvector 按索引写入。
 
         Note:
             副作用：向 output_dir 写入两个 npy 文件（覆盖同名文件）；
             推理在 no_grad 下分批执行以控制显存峰值。只前向被保留的物品，
-            保证 npy 行数与导出映射条目数严格一致，不留悬空映射。
+            保证 npy 行数与导出映射条目数严格一致，不留悬空映射。冷物品行必须由
+            调用方按同一顺序写进 ``id_mapping``，否则行号会错位。
         """
         if note_indices is None:
             note_indices = np.arange(len(encoded["note_to_idx"]), dtype=np.int64)
         note_indices = np.asarray(note_indices, dtype=np.int64)
+        extra_features = (
+            np.zeros((0, NOTE_FEAT_DIM), dtype=np.float32)
+            if extra_note_features is None
+            else np.asarray(extra_note_features, dtype=np.float32)
+        )
         model.eval()
         with torch.no_grad():
             all_user_ids = torch.arange(
@@ -1181,6 +1298,15 @@ if HAS_TORCH:
                 device=device,
             )
             note_emb = model.forward_note(note_ids, note_feats).cpu().numpy()
+
+        if len(extra_features):
+            note_emb = np.concatenate(
+                [
+                    note_emb,
+                    _untrained_note_vectors(model, extra_features, device, extra_seed),
+                ],
+                axis=0,
+            )
 
         user_emb_path = output_dir / "user_embeddings.npy"
         note_emb_path = output_dir / "note_embeddings.npy"
@@ -1393,8 +1519,36 @@ def main(argv: Sequence[str] | None = None) -> None:
                 f"{args.export_min_positives} 次的物品，"
                 f"保留 {len(exported_note_to_idx)} 个"
             )
+
+        # 冷物品追加在词表物品之后：词表部分的行号与顺序保持原样，已有 bundle
+        # 的映射可以逐位复现；冷物品按 note_id 升序接在后面，行号连续。
+        cold_values: list[str] = []
+        cold_features = np.zeros((0, NOTE_FEAT_DIM), dtype=np.float32)
+        vocab_export_rows = len(export_indices)
+        if args.export_include_cold_items:
+            cold_values, cold_features = export_cold_note_selection(
+                encoded, data, min_positives=args.export_min_positives
+            )
+            exported_note_to_idx = {
+                **exported_note_to_idx,
+                **{
+                    value: vocab_export_rows + offset
+                    for offset, value in enumerate(cold_values)
+                },
+            }
+            print(
+                f"冷物品导出：词表物品 {vocab_export_rows} + 冷物品 "
+                f"{len(cold_values)} = 总导出 {len(exported_note_to_idx)}"
+            )
+
         user_emb_path, note_emb_path = _export_embeddings(
-            model, encoded, args.output_dir, device, note_indices=export_indices
+            model,
+            encoded,
+            args.output_dir,
+            device,
+            note_indices=export_indices,
+            extra_note_features=cold_features,
+            extra_seed=args.seed,
         )
 
         id_mapping = {
@@ -1464,6 +1618,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "mask_same_user_positives": True,
                     "export_min_positives": args.export_min_positives,
                     "export_filtered_items": int(export_filtered),
+                    "export_include_cold_items": bool(args.export_include_cold_items),
+                    "cold_items_exported": int(len(cold_values)),
                     "num_exported_items": int(len(exported_note_to_idx)),
                     "lr_scheduler": args.lr_scheduler,
                     "min_lr": args.min_lr,
@@ -1498,6 +1654,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "logq_alpha": args.logq_alpha,
                     "mask_same_user_positives": True,
                     "export_min_positives": args.export_min_positives,
+                    "export_include_cold_items": bool(args.export_include_cold_items),
                 },
             )
         )

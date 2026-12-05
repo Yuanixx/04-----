@@ -1,0 +1,70 @@
+{
+  "schema": "itemcf-recall-v1",
+  "dataset": {
+    "path": "E:\\datasets\\Qilin\\normalized\\recommendation-v1\\interactions.csv",
+    "rows": 1202542,
+    "users": 10297,
+    "items_full_catalog": 583208,
+    "positive_rows": 304836
+  },
+  "split": {
+    "val_ratio": 0.2,
+    "train_rows": 962032,
+    "validation_rows": 240510,
+    "positive_train_rows": 246336,
+    "positive_validation_rows": 58500,
+    "note": "time_based_split 严格时间边界，训练段 max(timestamp) < 验证段 min(timestamp)"
+  },
+  "protocol": {
+    "vocabulary": "训练段出现过的全部 note_id（升序）共 480619 个，用户 9381 个",
+    "items_indexed": 480619,
+    "items_with_neighbors": 155108,
+    "similarity_pairs": 4932890,
+    "item_coverage": 0.996601,
+    "mean_similarity": 0.682889,
+    "mean_truth_per_user": 11.6196,
+    "unindexable_positive_rows": 25893,
+    "unindexable_positive_ratio": 0.442615,
+    "recall_ceiling": 0.557385,
+    "candidate_pool_ceiling": 0.02245
+  },
+  "params": {
+    "ks": [
+      10,
+      20,
+      50
+    ],
+    "val_ratio": 0.2,
+    "half_life_hours": 72.0,
+    "min_cooccur": 1,
+    "sequence_window": 20
+  },
+  "aggregation": "sum",
+  "top_neighbors": 50,
+  "users_evaluated": 4464,
+  "cold_users": 100,
+  "unindexable_positive_ratio": 0.442615,
+  "itemcf": {
+    "recall@10": 0.00044,
+    "ndcg@10": 0.000494,
+    "recall@20": 0.000553,
+    "ndcg@20": 0.000505,
+    "recall@50": 0.001138,
+    "ndcg@50": 0.00073
+  },
+  "popularity": {
+    "recall@10": 0.002957,
+    "ndcg@10": 0.004949,
+    "recall@20": 0.004583,
+    "ndcg@20": 0.004934,
+    "recall@50": 0.00795,
+    "ndcg@50": 0.0059
+  },
+  "findings": [
+    "ItemCF（聚合=sum，top_neighbors=50）ndcg@10 0.000494 / recall@50 0.001138；热度基线 ndcg@10 0.004949 / recall@50 0.00795，相对分别为 0.10× / 0.14×",
+    "验证段 58500 条留出正例里有 25893 条不可召回（44.2615%），召回上限 0.5574；ItemCF 与热度基线共用该分母（每用户均值 11.6196 条正例）",
+    "4464 个可评估用户进入均值，100 个冷用户（训练段无正反馈或种子物品没有相似邻居）被跳过；相似表覆盖 0.9966 的训练段物品、平均相似度 0.682889",
+    "种子 top-50 邻居并集构成的候选池在验证段只覆盖 2.2450% 的可召回正例，ItemCF 的 Recall 上限就是这个比例，指标低主要来自「池子里没有正确答案」而非排序公式",
+    "结论：ItemCF 在 ndcg@10 上低于热度基线，单靠协同扩散不能替代热度召回，上线时需要与热度通道混合而非替换"
+  ]
+}

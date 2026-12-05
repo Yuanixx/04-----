@@ -111,6 +111,29 @@ ndcg@10 0.001661、recall@50 0.004365，相对旧特征 40 epoch 的 0.000630/0.
 
 证据：[`verification/qilin-retrieval-recall-2026-12-05.json`](verification/qilin-retrieval-recall-2026-12-05.json)。
 
+### ItemCF 离线召回质量（`scripts/evaluate_itemcf.py`）
+
+`build_itemcf.py` 只负责产相似表，质量一直没证据。`evaluate_itemcf.py` 复用同一套切分与
+分母口径（训练已见剔除、不可召回正例按 miss 计）给 ItemCF 打分：
+
+```bash
+python scripts/evaluate_itemcf.py \
+  --interactions <Qilin CSV> --top-neighbors 50 \
+  --output verification/qilin-itemcf-recall-2026-12-05.json
+```
+
+Qilin 全量结果：ndcg@10 **0.000494**、recall@50 **0.001138**，热度基线 0.004949 / 0.007950。
+根因是候选池覆盖：种子物品 top-50 邻居的并集只覆盖 2.245% 的可召回正例，91.5% 的用户
+一个正确物品都不在池里。也就是说这条通道的召回上限本身只有 ~0.022，低不是打分公式写错。
+结论：ItemCF 只能做混合通道的补充，不能替代热度召回。
+
+### 冷启动物品导出（`--export-include-cold-items`）
+
+`--export-min-positives` 的反面取舍：训练窗口外的物品（含验证段才出现的）可以用笔记塔
+前向出向量，导出后在线上“能被检索到”。默认关闭；打开后追加在词表物品之后，`id_mapping`
+行号严格对应。注意冷物品只有全 0 特征 + 未训练的随机 ID embedding，向量质量只保证覆盖、
+不保证排序；`--export-min-positives > 0` 与它互斥。
+
 ### 复现曝光感知对比实验（Qilin recommendation_train）
 
 ```bash
