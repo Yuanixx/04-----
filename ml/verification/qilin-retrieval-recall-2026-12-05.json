@@ -139,6 +139,40 @@
       "gates_passed": false
     },
     {
+      "name": "tt-feat10-cold",
+      "config": {
+        "epochs": 10,
+        "batch_size": 512,
+        "lr": 0.003,
+        "lr_scheduler": "cosine",
+        "min_lr": 0.0001,
+        "grad_clip": 5.0,
+        "features": "two_tower_features",
+        "logq_correction": true,
+        "logq_alpha": 1.0,
+        "mask_same_user_positives": true,
+        "export_include_cold_items": true,
+        "final_loss": 4.9659
+      },
+      "honest_metric": {
+        "ndcg@10": 0.000886,
+        "recall@50": 0.002161,
+        "recall@10": 0.00054,
+        "recall@20": 0.000883,
+        "ndcg@20": 0.000967,
+        "ndcg@50": 0.001445
+      },
+      "coverage": {
+        "items": 583208,
+        "vocab_items": 26860,
+        "cold_items": 556348,
+        "unindexable_positive_rows": 0,
+        "unindexable_positive_ratio": 0.0
+      },
+      "gates_passed": false,
+      "note": "全目录导出把不可召回正例从 62.27% 降到 0，但 recall@50 从 0.003327 掉到 0.002161：冷物品只有全 0 特征 + 未训练随机 ID embedding，会挤掉真实命中。覆盖率不等于质量，默认关闭"
+    },
+    {
       "name": "tt-feat40-logq",
       "config": {
         "epochs": 40,
@@ -288,6 +322,7 @@
     "logQ 纠偏是转折点：item 平均余弦与 log1p(训练正反馈数) 的相关系数从 −0.497 变为 +0.731（40 epoch +0.745），模型开始按真实流行度排序。消融：只开同用户正例屏蔽时 ndcg@10 0.000119（纯特征 0.000087），同时开 logQ 才到 0.000918",
     "40 epoch 后纯双塔 ndcg@10 0.001661、recall@50 0.004365，相对旧特征 40 epoch 的 0.000630/0.001428 提升 2.64×/3.06×，但仍分别落后热度基线 3.10×/1.95×",
     "候选过滤仍不是修复：只保留训练正反馈≥10 的 2,095 个物品，ndcg@10 也只有 0.001777、recall@50 0.005137",
+    "冷启动导出把候选覆盖从 37.73% 提到 100%（583,208 个物品，不可召回正例 0），但 recall@50 从 0.003327 掉到 0.002161：冷物品只有全 0 特征与未训练随机 ID embedding，会挤掉真实命中，覆盖率不等于质量，该开关默认关闭",
     "热度混合没有任何 alpha 能同时超过基线：alpha=2 时 ndcg@10 0.005435 > 0.005142，但 recall@50 0.008531 < 0.008533；alpha=1 时 recall@50 0.008791 > 0.008533，但 ndcg@10 0.004812 < 0.005142。个性化边际贡献在统计噪声内",
     "根本限制是数据本身：Qilin 的 category/author/device 三列全为空，没有内容或社交特征；平均每用户 13 条正例、每物品 3.8 条正例，双塔只能学到「流行度」而学不到「这个用户为什么喜欢这件物品」",
     "结论：向量召回不能替代热度召回，门禁继续保持失败。生产上热度通道必须保留为主通道；向量通道若启用，需要叠加热度先验（alpha≈2）并接受个性化增益≈0 的事实；要真正提升需要内容元数据或更强的协同信号（ItemCF 已在独立通道中）"
