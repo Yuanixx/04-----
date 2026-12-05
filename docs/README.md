@@ -122,7 +122,7 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 - [ ] 至少一个真实召回制品和一个真实排序制品达到预设离线阈值。
 - [ ] shadow/canary/回滚证据完整，并存在受控的 `champion`。
 - [x] 默认启动不展示 demo 假内容：`NEXT_PUBLIC_ENABLE_DEMO_CONTENT` 默认关闭，首页首屏/精选轮播/搜索发现位/本地搜索兜底均不再注入静态笔记。
-- [ ] Web 真实 Feed 游标分页与互动闭环：曝光上报已在 `recall-two-tower` 验收，点赞/收藏/评论的浏览器回归仍需补齐。
+- [ ] Web 交互的浏览器回归：Feed 游标分页与曝光上报已在 `recall-two-tower` 验收，点赞/收藏/评论/关注已接入接口层端到端验收（`tests/acceptance/social/verify_interactions.py`），Playwright 层的互动回归仍待补。
 - [x] 许可与贡献口径已明确：本项目不开源，仓库内不放 `LICENSE`/`CONTRIBUTING`/`SECURITY`，不视为缺口。
 
 ## 启动项目

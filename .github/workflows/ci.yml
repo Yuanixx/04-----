@@ -471,6 +471,14 @@ jobs:
               "policyVersion": policy,
           }))
           PY
+      - name: Assert social interactions end to end
+        # 社交链路（点赞/收藏/评论/关注的 toggle 语义与计数口径）此前只有单测：
+        # 曝光闭环直接用 SQL 插 like 行，而前端 e2e 是离线模式，接口层没有端到端证据。
+        # 放在归因导出之后，避免脚本产生的互动行干扰 PIT 样本断言。
+        run: |
+          python tests/acceptance/social/verify_interactions.py \
+            --api-base-url http://127.0.0.1:8082 \
+            --dsn "$RECALL_DSN"
       - name: Upload recall evidence
         if: always()
         uses: actions/upload-artifact@v4
