@@ -52,7 +52,7 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 | Admin | 可构建 | typecheck、11 个 Vitest 和 Vite build 通过；CI `admin-live-smoke` 已固化真实登录 + 看板 + 四个业务页 + 登出的浏览器门禁 |
 | Web 浏览器门禁 | 可构建 | CI `frontend` 在生产构建上跑桌面/移动双矩阵 Playwright（`PW_USE_PRODUCTION=1`），含首页、搜索、详情、发布、SEO 与无障碍回归 |
 | 完整运行态 | 本轮未验证 | Docker Desktop 未启动，因此当前 HEAD 的 Compose、API 黑盒和真实 serving 未重跑 |
-| 生产发布 | 未完成 | 没有可信平台曝光闭环、PIT 样本、champion、容量证据和正式开源许可证 |
+| 生产发布 | 未完成 | 没有可信平台曝光闭环、PIT 样本、champion 与容量证据（许可口径已定：本项目不开源，不提供 LICENSE） |
 
 本轮已经修复的关键问题：
 
@@ -102,11 +102,11 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 
 1. 用平台真实曝光和完整六目标样本替换 MovieLens/hash 基线。
 2. 建真实离线 ItemCF/用户与物料 embedding，并关联 DVC/MLflow 版本。
-3. 修复 Web 的 demo 内容、真实 Feed 翻页与 refresh token；Admin live E2E 已入库并在 CI `admin-live-smoke` 运行，可继续扩展到故障与安全矩阵。
+3. Web 不再默认依赖 demo 假内容：`NEXT_PUBLIC_ENABLE_DEMO_CONTENT` 默认关闭，首页首屏、精选轮播、搜索发现位与本地搜索兜底都不再注入静态笔记（CI 的纯前端 e2e 显式开启该变量以断言布局）；Feed 游标翻页与 refresh token 已实现；Admin live E2E 已入库并在 CI `admin-live-smoke` 运行，可继续扩展到故障与安全矩阵。
 4. MinIO 上传/匿名回放已接入并在 `recall-two-tower` 做真实对象存储验收（run 47444490327）；缩略图/转码、恶意文件扫描、孤儿清理仍未实现。
 5. 为 ES 索引对账接入周期调度与告警：`reconcile_es.py` 已可对账 missing/stale/orphan（默认 dry-run）；Kafka→ES 写入、坏事件死信、毒丸重放与停放已在 CI `search-es` 真实 broker 上验收（run 47451875079），事务性 outbox 的单测已覆盖、真实 broker 链路待下一次 `search-es` 复验；启用态查询由同一 job 覆盖。
 6. 增加第二个业务接入场景，证明推荐核心不依赖 Moment 内容模型。
-7. 发布前增加 `LICENSE`、安全说明、贡献指南和版本兼容策略。
+7. 许可与贡献口径已定：本项目不开源，不添加 `LICENSE`、安全说明与贡献指南；对外分发或授权由所有者单独出具文件，不再作为本仓库的交付项。
 
 ## V1 完成标准
 
@@ -121,8 +121,9 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 - [ ] PIT 样本与在线快照逐维一致性通过。
 - [ ] 至少一个真实召回制品和一个真实排序制品达到预设离线阈值。
 - [ ] shadow/canary/回滚证据完整，并存在受控的 `champion`。
-- [ ] 默认启动不依赖 demo 假内容，Web 能完成真实 Feed 分页和互动。
-- [ ] 仓库具有明确开源许可证和最小安全/贡献文档。
+- [x] 默认启动不展示 demo 假内容：`NEXT_PUBLIC_ENABLE_DEMO_CONTENT` 默认关闭，首页首屏/精选轮播/搜索发现位/本地搜索兜底均不再注入静态笔记。
+- [ ] Web 真实 Feed 游标分页与互动闭环：曝光上报已在 `recall-two-tower` 验收，点赞/收藏/评论的浏览器回归仍需补齐。
+- [x] 许可与贡献口径已明确：本项目不开源，仓库内不放 `LICENSE`/`CONTRIBUTING`/`SECURITY`，不视为缺口。
 
 ## 启动项目
 
@@ -142,6 +143,8 @@ npm run dev
 # 4. 启动用户 Web
 Set-Location ../../frontend/apps/web
 npm ci
+# 无后端数据时想看演示内容就带上这个变量；不设则首屏为空，只展示真实 Feed
+# NEXT_PUBLIC_ENABLE_DEMO_CONTENT=1
 npm run dev -- --hostname 0.0.0.0 --port 3000
 ```
 

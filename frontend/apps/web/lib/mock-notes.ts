@@ -3,6 +3,12 @@
  * @brief 演示用 mock 笔记数据：离线/降级场景的静态内容。
  * @description 仅在后端不可达的开发演示路径使用；生产构建通过环境开关剔除，不得进入真实数据链路。
  */
+// 演示内容总开关：默认关闭，真实部署与默认开发都不展示假数据。
+// 只有显式设置 NEXT_PUBLIC_ENABLE_DEMO_CONTENT=1（离线演示、纯前端 e2e）时才启用。
+// Next 会在构建期把该表达式内联成常量，因此生产产物里走的是空数据分支。
+export const DEMO_CONTENT_ENABLED =
+  process.env.NEXT_PUBLIC_ENABLE_DEMO_CONTENT === "1";
+
 // 离线/冷启动 UI 共用的静态预览数据。字段刻意贴近真实推荐 DTO，保证网络失败
 // 时页面仍走同一套卡片和详情链接；它不是测试随机源，排序和展示应保持确定性。
 export interface MockNotePreview {

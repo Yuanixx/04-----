@@ -3,7 +3,7 @@
  * @brief 搜索领域模型：结果 DTO → 视图模型转换与去重。
  * @description 规范化搜索结果结构并按笔记 ID 去重；高亮片段生成在此完成。
  */
-import { SEARCH_MOCK_NOTES } from "@/lib/mock-notes";
+import { DEMO_CONTENT_ENABLED, SEARCH_MOCK_NOTES } from "@/lib/mock-notes";
 import type { NoteItem, SearchSnapshot, SearchSort } from "./types";
 
 export const MAX_QUERY_LENGTH = 100;
@@ -57,7 +57,13 @@ const MOCK_RESULTS: NoteItem[] = SEARCH_MOCK_NOTES.map((note) => ({
   tags: note.tags,
 }));
 
-export const DISCOVERY_RESULTS = MOCK_RESULTS.slice(0, 12);
+/**
+ * 发现位默认数据：仅在演示内容开启时用静态笔记填充，否则留空由真实搜索接口驱动。
+ * 搜索页在无关键词时依赖它渲染「发现更多」，因此这里必须是显式空数组而不是 undefined。
+ */
+export const DISCOVERY_RESULTS = DEMO_CONTENT_ENABLED
+  ? MOCK_RESULTS.slice(0, 12)
+  : [];
 
 /** 把 URL 中的任意排序值收窄为页面支持的排序类型。 */
 export function parseSearchSort(value: string | null): SearchSort {
@@ -138,6 +144,11 @@ function mapSearchItem(
 }
 
 async function searchNotesLocal(query: string): Promise<NoteItem[]> {
+  // 演示内容关闭时不返回本地假结果：搜不到就展示空结果与错误提示，
+  // 让用户明确知道「没有命中」，而不是把静态笔记伪装成搜索结果。
+  if (!DEMO_CONTENT_ENABLED) {
+    return [];
+  }
   await new Promise((resolve) => setTimeout(resolve, 300));
   const normalizedQuery = query.toLowerCase();
   return MOCK_RESULTS.filter(

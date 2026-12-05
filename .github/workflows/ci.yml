@@ -512,6 +512,9 @@ jobs:
       - name: Production build
         env:
           NEXT_PUBLIC_API_URL: /api/v1
+          # 纯前端 e2e 没有后端，必须显式开启演示内容才能断言卡片渲染；
+          # 真实部署与本地默认都不设该变量，因此不会展示假数据。
+          NEXT_PUBLIC_ENABLE_DEMO_CONTENT: "1"
         run: npm run build
       - name: Type-check application and Playwright contracts
         run: |
