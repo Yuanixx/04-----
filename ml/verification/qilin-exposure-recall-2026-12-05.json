@@ -1,0 +1,343 @@
+{
+  "schema_version": "exposure-recall-evidence-v1",
+  "generated_at": "2026-12-05T02:07:44+00:00",
+  "purpose": "在真实 Qilin 曝光数据上量化位置偏差、曝光负采样与 IPS 纠偏对双塔召回的效果与代价",
+  "dataset": {
+    "dataset_id": "qilin/xhs-search-rec",
+    "splits": [
+      "recommendation_train"
+    ],
+    "parquet": {
+      "path": "recommendation_train/train-00000-of-00001.parquet",
+      "bytes": 65785413,
+      "sha256": "42b3679342c369c5df3802355a5fd0029dcedc5709a2248497ae1ac6fe56533d"
+    },
+    "canonical": {
+      "path": "E:\\datasets\\Qilin\\normalized\\recommendation-v1\\interactions.csv",
+      "bytes": 109150938,
+      "sha256": "e7dda065ed46f605f9c5e24bc9736f727114650453a0f76b2b6c8848f153e820",
+      "rows": 1202542,
+      "requests": 83437,
+      "users": 10297,
+      "items": 583208,
+      "ctr": 0.251403
+    },
+    "position_ctr": {
+      "1": 0.548228,
+      "2": 0.416203,
+      "3": 0.364456,
+      "4": 0.310198,
+      "5": 0.223388,
+      "16+": 0.194093
+    }
+  },
+  "runs": {
+    "baseline": {
+      "directory": "E:\\datasets\\work\\tt-baseline",
+      "config": {
+        "seed": 42,
+        "epochs": 2,
+        "batch_size": 1024,
+        "lr": 0.001,
+        "embedding_dim": 128,
+        "temperature": 0.07,
+        "item_vocab": "positive",
+        "negative_mode": "in_batch",
+        "negatives_per_positive": 1,
+        "debias": "none"
+      },
+      "stats": {
+        "num_users": 9380,
+        "num_items": 155637,
+        "num_positive_pairs": 246336,
+        "item_vocab": "positive",
+        "min_item_exposures": null,
+        "negative_mode": "in_batch",
+        "negatives_per_positive": 1,
+        "debias": "none"
+      },
+      "metrics": {
+        "train_loss": 6.924571,
+        "hit_rate_at_10": 0.000158,
+        "ndcg_at_10": 0.691186,
+        "recall_at_10": 0.908143,
+        "slate_coverage_at_10": 0.855035,
+        "validation_rows": 240510.0,
+        "validation_positive_rows": 58500.0,
+        "validation_known_positive_rows": 18957.0
+      },
+      "propensity_global_ctr": null,
+      "propensity_deep": null
+    },
+    "exposure_aware_ips": {
+      "directory": "E:\\datasets\\work\\tt-deep",
+      "config": {
+        "seed": 42,
+        "epochs": 2,
+        "batch_size": 1024,
+        "lr": 0.001,
+        "embedding_dim": 128,
+        "temperature": 0.07,
+        "item_vocab": "all",
+        "negative_mode": "mixed",
+        "negatives_per_positive": 2,
+        "debias": "ips"
+      },
+      "stats": {
+        "num_users": 7820,
+        "num_items": 26860,
+        "num_positive_pairs": 101894,
+        "item_vocab": "all",
+        "min_item_exposures": null,
+        "negative_mode": "mixed",
+        "negatives_per_positive": 2,
+        "debias": "ips"
+      },
+      "metrics": {
+        "train_loss": 7.459703,
+        "hit_rate_at_10": 0.000957,
+        "ndcg_at_10": 0.706374,
+        "recall_at_10": 0.924372,
+        "slate_coverage_at_10": 0.913209,
+        "validation_rows": 240510.0,
+        "validation_positive_rows": 58500.0,
+        "validation_known_positive_rows": 13585.0
+      },
+      "propensity_global_ctr": 0.254126,
+      "propensity_deep": 0.368093
+    },
+    "exposure_aware_no_ips": {
+      "directory": "E:\\datasets\\work\\tt-deep-noips",
+      "config": {
+        "seed": 42,
+        "epochs": 2,
+        "batch_size": 1024,
+        "lr": 0.001,
+        "embedding_dim": 128,
+        "temperature": 0.07,
+        "item_vocab": "all",
+        "min_item_exposures": 5,
+        "negative_mode": "mixed",
+        "negatives_per_positive": 2,
+        "debias": "none"
+      },
+      "stats": {
+        "num_users": 7820,
+        "num_items": 26860,
+        "num_positive_pairs": 101894,
+        "item_vocab": "all",
+        "min_item_exposures": 5,
+        "negative_mode": "mixed",
+        "negatives_per_positive": 2,
+        "debias": "none"
+      },
+      "metrics": {
+        "train_loss": 7.462141,
+        "hit_rate_at_10": 0.000662,
+        "ndcg_at_10": 0.707289,
+        "recall_at_10": 0.926342,
+        "slate_coverage_at_10": 0.910611,
+        "validation_rows": 240510.0,
+        "validation_positive_rows": 58500.0,
+        "validation_known_positive_rows": 13585.0
+      },
+      "propensity_global_ctr": null,
+      "propensity_deep": null
+    },
+    "exposure_aware_ips_5neg_3ep": {
+      "directory": "E:\\datasets\\work\\tt-deep5",
+      "config": {
+        "seed": 42,
+        "epochs": 3,
+        "batch_size": 1024,
+        "lr": 0.001,
+        "embedding_dim": 128,
+        "temperature": 0.07,
+        "item_vocab": "all",
+        "negative_mode": "mixed",
+        "negatives_per_positive": 5,
+        "debias": "ips"
+      },
+      "stats": {
+        "num_users": 7820,
+        "num_items": 26860,
+        "num_positive_pairs": 101894,
+        "item_vocab": "all",
+        "min_item_exposures": null,
+        "negative_mode": "mixed",
+        "negatives_per_positive": 5,
+        "debias": "ips"
+      },
+      "metrics": {
+        "train_loss": 7.747869,
+        "hit_rate_at_10": 0.000589,
+        "ndcg_at_10": 0.703823,
+        "recall_at_10": 0.923675,
+        "slate_coverage_at_10": 0.912343,
+        "validation_rows": 240510.0,
+        "validation_positive_rows": 58500.0,
+        "validation_known_positive_rows": 13585.0
+      },
+      "propensity_global_ctr": 0.254126,
+      "propensity_deep": 0.368093
+    },
+    "exposure_aware_ips_min2": {
+      "directory": "E:\\datasets\\work\\tt-deep2",
+      "config": {
+        "seed": 42,
+        "epochs": 2,
+        "batch_size": 1024,
+        "lr": 0.001,
+        "embedding_dim": 128,
+        "temperature": 0.07,
+        "item_vocab": "all",
+        "negative_mode": "mixed",
+        "negatives_per_positive": 2,
+        "debias": "ips"
+      },
+      "stats": {
+        "num_users": 8638,
+        "num_items": 111782,
+        "num_positive_pairs": 152806,
+        "item_vocab": "all",
+        "min_item_exposures": null,
+        "negative_mode": "mixed",
+        "negatives_per_positive": 2,
+        "debias": "ips"
+      },
+      "metrics": {
+        "train_loss": 7.461614,
+        "hit_rate_at_10": 0.0,
+        "ndcg_at_10": 0.661984,
+        "recall_at_10": 0.88196,
+        "slate_coverage_at_10": 0.817395,
+        "validation_rows": 240510.0,
+        "validation_positive_rows": 58500.0,
+        "validation_known_positive_rows": 20343.0
+      },
+      "propensity_global_ctr": 0.254126,
+      "propensity_deep": 0.368093
+    }
+  },
+  "paired_comparisons": {
+    "baseline_vs_exposure_aware_ips": {
+      "common_rows": 51633,
+      "bundles": {
+        "baseline": {
+          "scoreable_rows": 74609,
+          "metrics": {
+            "coverage@10": 0.926168,
+            "ndcg@10": 0.718647,
+            "recall@10": 0.931105
+          }
+        },
+        "deep": {
+          "scoreable_rows": 56204,
+          "metrics": {
+            "coverage@10": 0.928863,
+            "ndcg@10": 0.720701,
+            "recall@10": 0.933384
+          }
+        }
+      },
+      "delta": {
+        "coverage@10": 0.002695,
+        "ndcg@10": 0.002055,
+        "recall@10": 0.002279
+      }
+    },
+    "baseline_vs_exposure_aware_min2": {
+      "common_rows": 66735,
+      "bundles": {
+        "baseline": {
+          "scoreable_rows": 74609,
+          "metrics": {
+            "coverage@10": 0.87693,
+            "ndcg@10": 0.699264,
+            "recall@10": 0.914135
+          }
+        },
+        "deep2": {
+          "scoreable_rows": 84901,
+          "metrics": {
+            "coverage@10": 0.877024,
+            "ndcg@10": 0.698669,
+            "recall@10": 0.911919
+          }
+        }
+      },
+      "delta": {
+        "coverage@10": 9.3e-05,
+        "ndcg@10": -0.000595,
+        "recall@10": -0.002215
+      }
+    },
+    "ips_vs_no_ips_same_config": {
+      "common_rows": 56204,
+      "bundles": {
+        "noips": {
+          "scoreable_rows": 56204,
+          "metrics": {
+            "coverage@10": 0.910611,
+            "ndcg@10": 0.707289,
+            "recall@10": 0.926342
+          }
+        },
+        "ips": {
+          "scoreable_rows": 56204,
+          "metrics": {
+            "coverage@10": 0.913209,
+            "ndcg@10": 0.706374,
+            "recall@10": 0.924372
+          }
+        }
+      },
+      "delta": {
+        "coverage@10": 0.002598,
+        "ndcg@10": -0.000914,
+        "recall@10": -0.00197
+      }
+    },
+    "ips_2neg_vs_5neg_3ep": {
+      "common_rows": 56204,
+      "bundles": {
+        "deep": {
+          "scoreable_rows": 56204,
+          "metrics": {
+            "coverage@10": 0.913209,
+            "ndcg@10": 0.706374,
+            "recall@10": 0.924372
+          }
+        },
+        "deep5": {
+          "scoreable_rows": 56204,
+          "metrics": {
+            "coverage@10": 0.912343,
+            "ndcg@10": 0.703823,
+            "recall@10": 0.923675
+          }
+        }
+      },
+      "delta": {
+        "coverage@10": -0.000866,
+        "ndcg@10": -0.002551,
+        "recall@10": -0.000697
+      }
+    }
+  },
+  "findings": [
+    "位置偏差真实存在：首位 CTR 0.5482，16 位以后 0.1941，倍率约 2.82；不纠偏时模型可以把展示位置当成用户偏好。",
+    "baseline_vs_exposure_aware_ips: ndcg@10 +0.0021, recall@10 +0.0023, coverage@10 +0.0027 （公共验证行 51633）",
+    "ips_vs_no_ips_same_config: ndcg@10 -0.0009, recall@10 -0.0020, coverage@10 +0.0026 （公共验证行 56204）",
+    "ips_2neg_vs_5neg_3ep: ndcg@10 -0.0026, recall@10 -0.0007, coverage@10 -0.0009 （公共验证行 56204）",
+    "baseline_vs_exposure_aware_min2: ndcg@10 -0.0006, recall@10 -0.0022, coverage@10 +0.0001 （公共验证行 66735）",
+    "结论：曝光感知链路已可在真实数据上端到端训练并产出可对齐比较；本预算下差异很小且 IPS 消融无正收益，因此默认仍关闭纠偏开关，不能据此宣称线上提升。"
+  ],
+  "caveats": [
+    "单 seed、2 epoch、CPU 训练，差异幅度通常小于 0.003，不能当成稳定增益；发布前需要多 seed 与更长训练。",
+    "列表级指标衡量「已曝光物品内的排序」，与 retrieval recall 不同；Qilin 使用数据集原生 id（user_idx 从 0 开始），当前 evaluate_recall.py 要求正整数主键，因此真实数据 bundle 没有跑该门禁。",
+    "min_item_exposures 越大，能打分的验证行越少；剪枝换来更可学的物品向量，但牺牲目录覆盖，取舍需按线上召回目标再定。",
+    "IPS 的识别假设是「物品与检视概率独立」，Qilin 的展示策略并非随机，估计只能减轻偏差，不能消除未观测混淆。",
+    "baseline 与部分较早 run 在补充 min_item_exposures 字段前训练，stats 里该字段为 null 表示当时未记录（实际取默认 1，未剪枝）。"
+  ]
+}

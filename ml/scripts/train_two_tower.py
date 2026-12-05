@@ -328,6 +328,11 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default="none",
         help="ips 表示按位置检视概率的倒数加权正例",
     )
+    parser.add_argument(
+        "--skip-baseline-tables",
+        action="store_true",
+        help="跳过 baseline_tables 生成（百万行真实数据下 500 维特征帧写入很慢）",
+    )
     parser.add_argument("--smoke-test", action="store_true", help="跑冒烟测试")
     return parser.parse_args(argv)
 
@@ -443,35 +448,56 @@ def encode_interactions(
     user_to_idx = {v: i for i, v in enumerate(user_values)}
     note_to_idx = {v: i for i, v in enumerate(note_values)}
 
-    # 用户前四维是计数/比率；该基线的 4..31 维保持零值，不携带学习到的来源信号。
+    # 用户特征按 key 一次 groupby 聚合。
+    # 旧实现是「每个用户扫一遍全表」，复杂度 O(用户数 × 行数)：Qilin 1,202,542 行
+    # × 10,297 用户已经跑不完，583,208 笔记那一侧更是天文数字。这里改成按 key
+    # 聚合一趟，复杂度 O(行数)，特征口径与旧实现逐项一致。
+    user_keys = data["user_id"].astype(str)
+    note_keys = data["note_id"].astype(str)
+    positive_rows = pd.Series(
+        positive_mask(data).astype(np.float64), index=data.index
+    )
+    user_agg = pd.DataFrame(
+        {
+            "interactions": data.groupby(user_keys, sort=False).size(),
+            "unique_notes": data.groupby(user_keys, sort=False)["note_id"].nunique(),
+            "dwell_mean": data.groupby(user_keys, sort=False)["dwell_time"].mean(),
+            "positives": positive_rows.groupby(user_keys, sort=False).sum(),
+        }
+    ).reindex(pd.Index(user_values))
     user_feats = np.zeros((len(user_to_idx), USER_FEAT_DIM), dtype=np.float32)
-    for uid, idx in user_to_idx.items():
-        group = data[data["user_id"].astype(str) == uid]
-        event_type = group["event_type"]
-        user_feats[idx, 0] = len(group) / USER_FEAT_NORM
-        user_feats[idx, 1] = group["note_id"].nunique() / USER_FEAT_UNIQUE_NOTE_NORM
-        positives = event_type.isin(list(POSITIVE_EVENT_TYPES)).sum()
-        user_feats[idx, 2] = positives / max(len(group), 1)
-        user_feats[idx, 3] = (
-            float(group["dwell_time"].mean()) / USER_FEAT_DWELL_NORM
-            if len(group)
-            else 0.0
-        )
+    user_feats[:, 0] = user_agg["interactions"].fillna(0).to_numpy() / USER_FEAT_NORM
+    user_feats[:, 1] = (
+        user_agg["unique_notes"].fillna(0).to_numpy() / USER_FEAT_UNIQUE_NOTE_NORM
+    )
+    user_feats[:, 2] = np.divide(
+        user_agg["positives"].fillna(0).to_numpy(),
+        np.maximum(user_agg["interactions"].fillna(0).to_numpy(), 1),
+    )
+    user_feats[:, 3] = (
+        user_agg["dwell_mean"].fillna(0).to_numpy() / USER_FEAT_DWELL_NORM
+    )
 
-    # 笔记前四维是计数/比率；4..31 维保持零值，仅用于固定输入宽度。
+    note_agg = pd.DataFrame(
+        {
+            "exposures": data.groupby(note_keys, sort=False).size(),
+            "unique_users": data.groupby(note_keys, sort=False)["user_id"].nunique(),
+            "dwell_mean": data.groupby(note_keys, sort=False)["dwell_time"].mean(),
+            "positives": positive_rows.groupby(note_keys, sort=False).sum(),
+        }
+    ).reindex(pd.Index(note_values))
     note_feats = np.zeros((len(note_to_idx), NOTE_FEAT_DIM), dtype=np.float32)
-    for nid, idx in note_to_idx.items():
-        group = data[data["note_id"].astype(str) == nid]
-        event_type = group["event_type"]
-        note_feats[idx, 0] = len(group) / NOTE_FEAT_EXPOSURE_NORM
-        note_feats[idx, 1] = group["user_id"].nunique() / NOTE_FEAT_UNIQUE_USER_NORM
-        positives = event_type.isin(list(POSITIVE_EVENT_TYPES)).sum()
-        note_feats[idx, 2] = positives / max(len(group), 1)
-        note_feats[idx, 3] = (
-            float(group["dwell_time"].mean()) / USER_FEAT_DWELL_NORM
-            if len(group)
-            else 0.0
-        )
+    note_feats[:, 0] = note_agg["exposures"].fillna(0).to_numpy() / NOTE_FEAT_EXPOSURE_NORM
+    note_feats[:, 1] = (
+        note_agg["unique_users"].fillna(0).to_numpy() / NOTE_FEAT_UNIQUE_USER_NORM
+    )
+    note_feats[:, 2] = np.divide(
+        note_agg["positives"].fillna(0).to_numpy(),
+        np.maximum(note_agg["exposures"].fillna(0).to_numpy(), 1),
+    )
+    note_feats[:, 3] = (
+        note_agg["dwell_mean"].fillna(0).to_numpy() / USER_FEAT_DWELL_NORM
+    )
 
     user_ids = pairs["user_id"].astype(str).map(user_to_idx).to_numpy(dtype=np.int64)
     note_ids = pairs["note_id"].astype(str).map(note_to_idx).to_numpy(dtype=np.int64)
@@ -1040,13 +1066,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         interactions_path = args.output_dir / "training_interactions.csv"
         train_data.to_csv(interactions_path, index=False)
 
-        build_baseline_artifacts(
-            interactions=train_data,
-            output_dir=args.output_dir / "baseline_tables",
-            dataset_id=dataset_id,
-            version=args.version,
-            synthetic=smoke_test,
-        )
+        if not args.skip_baseline_tables:
+            build_baseline_artifacts(
+                interactions=train_data,
+                output_dir=args.output_dir / "baseline_tables",
+                dataset_id=dataset_id,
+                version=args.version,
+                synthetic=smoke_test,
+            )
 
         metadata_path = write_metadata(
             MetadataArgs(
@@ -1081,10 +1108,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "embedding_dim": args.embedding_dim,
                     "temperature": TEMPERATURE,
                     "item_vocab": args.item_vocab,
+                    "min_item_exposures": args.min_item_exposures,
                     "negative_mode": args.negative_mode,
                     "negatives_per_positive": args.negatives_per_positive,
                     "debias": args.debias,
                     "position_bias": propensity_report,
+                    "baseline_tables": "skipped" if args.skip_baseline_tables else "written",
                 },
                 quality={
                     "synthetic": bool(smoke_test),
@@ -1101,6 +1130,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "embedding_dim": args.embedding_dim,
                     "temperature": TEMPERATURE,
                     "item_vocab": args.item_vocab,
+                    "min_item_exposures": args.min_item_exposures,
                     "negative_mode": args.negative_mode,
                     "negatives_per_positive": args.negatives_per_positive,
                     "debias": args.debias,

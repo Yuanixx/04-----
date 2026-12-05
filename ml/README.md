@@ -65,6 +65,18 @@ python scripts/train_two_tower.py \
 训练的 `artifact_metadata.json` 会同时记录 `ndcg@10` / `recall@10` / `coverage@10`
 （按 `request_id` 还原请求；无该列时才退回 `(user_id, timestamp)`）和位置偏差报告。
 
+两次训练的词表不同时，各自能打分的验证行也不同，直接比 metadata 里的指标会把
+「评估集合不同」当成「模型更好」。用同一批公共验证行做对齐比较：
+
+```bash
+python scripts/compare_slate_metrics.py \
+  --interactions <DATASETS_DIR>/Qilin/normalized/recommendation-v1/interactions.csv \
+  --bundle baseline=models/two_tower_baseline --bundle deep=models/two_tower_qilin \
+  --k 10 --output evidence/slate-compare.json
+```
+它只读 bundle 的 `user_embeddings.npy` / `note_embeddings.npy` / `id_mapping.json`，
+不需要 torch，并输出公共行数、各自可打分行数与逐指标差值。
+
 ### 5. 启动推理服务
 ```bash
 MODEL_DIR=./models uvicorn serving.app:app --host 0.0.0.0 --port 8000
