@@ -105,6 +105,18 @@ export class AdminController {
     return this.adminService.listExperiments();
   }
 
+  /**
+   * 诊断：查询某用户在指定实验中的分桶结果（只读，不写 Redis）。
+   * 运营排查「这个用户为什么没进候选组」以及回滚后「流量是否真的收回对照组」都依赖它。
+   */
+  @Get("ab/experiments/:id/assign")
+  assignExperiment(
+    @Param("id") id: string,
+    @Query("userId") userId: string,
+  ): Promise<string> {
+    return this.adminService.assignExperiment(id, Number(userId));
+  }
+
   /** 分页查审核任务，可按 status 过滤，按创建时间倒序。 */
   @Get("audit/tasks")
   getAuditTasks(

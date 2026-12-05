@@ -126,6 +126,10 @@ export interface ConfigHistoryEntry {
 /** A/B 实验列表记录，保留后端扩展字段。 */
 export interface ExperimentRecord extends JsonObject {
   id: string;
+  /** 被 canary 守卫自动回滚的时间戳；存在即表示流量已被收回对照组。 */
+  rollback_at?: string;
+  /** 回滚原因（决策引擎写入的判定摘要），用于运营追溯为什么被收回。 */
+  rollback_reason?: string;
 }
 
 export const AUTH_EXPIRED_EVENT = "admin-auth-expired";

@@ -160,7 +160,8 @@ jobs:
   search-es:
     # 搜索全栈联调：真实 PostgreSQL + pgvector、Redis、Elasticsearch 9.1 与 Kafka。
     # 顺序：播种 ADMIN → 读路径验收（发布→审核→搜索命中→计数→驳回剔除）→
-    # 写路径验收（Kafka 消费者建/删索引、坏事件死信、毒丸重放与停放）。
+    # 写路径验收（Kafka 消费者建/删索引、坏事件死信、毒丸重放与停放）→
+    # canary 回滚验收（劣化指标 → traffic 置 0 → 分桶全部回到 control）。
     # 索引不再由脚本直接写 ES：真实消费者的 note_status_changed(PENDING) 会立即驱逐文档。
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -256,6 +257,15 @@ jobs:
             --es-url http://127.0.0.1:9200 \
             --kafka-cli "docker compose -f infra/docker/docker-compose.yml -p recsys-search-ci exec -T kafka" \
             --timeout 150
+      - name: Run canary rollback acceptance
+        # 真实 Redis + 真实后端分桶：指标劣化 → traffic 置 0 → 同一批用户全部回到 control。
+        run: |
+          python3 -m pip install --quiet 'redis>=5.0.1'
+          python3 tests/acceptance/canary/verify_canary_rollback.py \
+            --api-base-url http://127.0.0.1:8082 \
+            --redis-url redis://127.0.0.1:6379/0 \
+            --admin-email "$ADMIN_SMOKE_EMAIL" \
+            --admin-password "$ADMIN_SMOKE_PASSWORD"
       - name: Backend and Elasticsearch logs
         if: failure()
         run: |

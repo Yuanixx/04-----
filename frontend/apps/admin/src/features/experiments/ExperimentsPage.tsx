@@ -15,6 +15,7 @@ import {
   Modal,
   Table,
   Tag,
+  Tooltip,
   Typography,
 } from "antd";
 import { ReloadOutlined } from "@ant-design/icons";
@@ -103,6 +104,24 @@ export default function ExperimentsPage() {
       width: 110,
       render: (value: unknown) => <Tag>{displayValue(value)}</Tag>,
     },
+    {
+      // 回滚列直接读 Redis 里由 canary 脚本写入的审计字段：
+      // 有 rollback_at 说明该实验的流量已被自动收回对照组，原因放在 tooltip 里。
+      title: "回滚",
+      dataIndex: "rollback_at",
+      width: 150,
+      render: (value: unknown, record) => {
+        const rolledBackAt = typeof value === "string" ? value.trim() : "";
+        if (!rolledBackAt) {
+          return <Text type="secondary">—</Text>;
+        }
+        return (
+          <Tooltip title={String(record.rollback_reason ?? "")}>
+            <Tag color="red">已自动回滚</Tag>
+          </Tooltip>
+        );
+      },
+    },
   ];
 
   return (
@@ -138,7 +157,7 @@ export default function ExperimentsPage() {
         type="info"
         showIcon
         message="按当前后端能力展示"
-        description="Java 仅实现创建与列表接口，因此后台不伪造启动、停止或实验报告按钮。"
+        description="后端只提供创建、列表与按用户查分桶三类接口，因此后台不伪造启动、停止或实验报告按钮；「已自动回滚」标记来自 canary 守卫写入实验配置的审计字段。"
       />
       <Card style={cardStyle}>
         <Table<ExperimentRecord>
