@@ -77,6 +77,27 @@ python scripts/compare_slate_metrics.py \
 它只读 bundle 的 `user_embeddings.npy` / `note_embeddings.npy` / `id_mapping.json`，
 不需要 torch，并输出公共行数、各自可打分行数与逐指标差值。
 
+### 复现曝光感知对比实验（Qilin recommendation_train）
+
+```bash
+CSV=<DATASETS_DIR>/Qilin/normalized/recommendation-v1/interactions.csv
+# 1) 旧基线：只正例 + batch 内负例
+python scripts/train_two_tower.py --interactions $CSV --epochs 2 --batch-size 1024 \
+  --output-dir work/tt-baseline
+# 2) 曝光感知：all 词表 + 裁到 >=5 次曝光 + mixed 负例 + IPS
+python scripts/train_two_tower.py --interactions $CSV --epochs 2 --batch-size 1024 \
+  --item-vocab all --min-item-exposures 5 --negative-mode mixed \
+  --negatives-per-positive 2 --debias ips --skip-baseline-tables \
+  --output-dir work/tt-deep
+# 3) IPS 消融：其余相同，只把 --debias 改成 none
+# 4) 对齐比较（必须用公共验证行）
+python scripts/compare_slate_metrics.py --interactions $CSV \
+  --bundle baseline=work/tt-baseline --bundle deep=work/tt-deep \
+  --k 10 --output work/slate-compare.json
+```
+本轮五次配置与全部 caveat 见
+[`verification/qilin-exposure-recall-2026-12-05.json`](verification/qilin-exposure-recall-2026-12-05.json)。
+
 ### 5. 启动推理服务
 ```bash
 MODEL_DIR=./models uvicorn serving.app:app --host 0.0.0.0 --port 8000
