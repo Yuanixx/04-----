@@ -95,6 +95,7 @@ def align_vectors(
     vectors: np.ndarray,
     *,
     label: str,
+    allow_zero: bool = False,
 ) -> tuple[list[int], np.ndarray]:
     """按索引把向量行还原成真实主键。
 
@@ -102,6 +103,8 @@ def align_vectors(
         mapping: ``{"<id>": <index>}`` 形式的词表映射，由训练脚本导出。
         vectors: 与词表等长的二维向量矩阵。
         label: 错误信息里的对象名（user/note），便于定位是哪一侧不一致。
+        allow_zero: 是否允许主键 0。数据库导出必须保持默认 False；离线研究数据
+            （如 Qilin 的 0-based user_idx）需要显式开启，不能静默放宽门禁。
 
     Returns:
         tuple: ``(ids, ordered_vectors)``；``ids[i]`` 对应 ``ordered_vectors[i]``。
@@ -131,7 +134,7 @@ def align_vectors(
             raise ValueError(
                 f"{label} 映射项非法: {raw_id!r} -> {raw_index!r}"
             ) from error
-        if primary_key <= 0:
+        if primary_key < 0 or (primary_key == 0 and not allow_zero):
             raise ValueError(f"{label} 主键必须为正整数，实际 {primary_key}")
         if index in indexed:
             raise ValueError(f"{label} 索引 {index} 重复出现")

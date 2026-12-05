@@ -72,8 +72,13 @@ REPORT_SCHEMA_VERSION = "recall-eval-v1"
 
 def load_bundle_vectors(
     bundle_dir: Path,
+    *,
+    allow_zero_ids: bool = False,
 ) -> tuple[list[int], np.ndarray, list[int], np.ndarray]:
     """读取训练 bundle 并对齐主键，返回 ``(user_ids, user_vecs, note_ids, note_vecs)``。
+
+    ``allow_zero_ids`` 只给离线研究数据用（例如 Qilin 的 0-based user_idx）；
+    数据库导出仍然要求正整数主键，不能靠这个开关绕过线上约束。
 
     Raises:
         ValueError: 缺少文件、维度不合法、索引非连续或主键非正整数。
@@ -91,10 +96,16 @@ def load_bundle_vectors(
     user_vectors = np.load(user_path, allow_pickle=False)
     note_vectors = np.load(note_path, allow_pickle=False)
     user_ids, user_vectors = align_vectors(
-        mapping.get("user_id_to_idx", {}), user_vectors, label="user"
+        mapping.get("user_id_to_idx", {}),
+        user_vectors,
+        label="user",
+        allow_zero=allow_zero_ids,
     )
     note_ids, note_vectors = align_vectors(
-        mapping.get("note_id_to_idx", {}), note_vectors, label="note"
+        mapping.get("note_id_to_idx", {}),
+        note_vectors,
+        label="note",
+        allow_zero=allow_zero_ids,
     )
     return (
         user_ids,
@@ -229,6 +240,7 @@ def evaluate(
     interactions_path: Path,
     val_ratio: float = DEFAULT_VAL_RATIO,
     ks: Sequence[int] = DEFAULT_KS,
+    allow_zero_ids: bool = False,
 ) -> dict[str, Any]:
     """计算模型与热度基线在同一批用户上的 Recall@K / NDCG@K。
 
@@ -237,7 +249,9 @@ def evaluate(
     （否则门禁会因为“没算这个 K”而误判通过）。
     """
     ks = tuple(sorted({int(k) for k in ks} | set(REQUIRED_KS)))
-    user_ids, user_vectors, note_ids, note_vectors = load_bundle_vectors(bundle_dir)
+    user_ids, user_vectors, note_ids, note_vectors = load_bundle_vectors(
+        bundle_dir, allow_zero_ids=allow_zero_ids
+    )
     sets = build_eval_sets(
         interactions_path,
         user_ids=user_ids,
@@ -364,6 +378,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="关闭“必须优于热度基线”门禁（仅用于诊断运行）",
     )
     parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument(
+        "--allow-zero-based-ids",
+        action="store_true",
+        help="允许主键 0（仅离线研究数据，如 Qilin 的 0-based user_idx）；数据库导出仍严格",
+    )
     return parser.parse_args(argv)
 
 
@@ -375,6 +394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         interactions_path=args.interactions,
         val_ratio=args.val_ratio,
         ks=tuple(args.k),
+        allow_zero_ids=args.allow_zero_based_ids,
     )
     failures = check_gates(
         report,

@@ -85,6 +85,20 @@ class TestAlignment:
         with pytest.raises(ValueError, match="正整数"):
             align_vectors({"0": 0}, np.zeros((1, 2), dtype=np.float32), label="note")
 
+    def test_allows_zero_based_ids_only_when_explicitly_enabled(self):
+        """离线研究数据的 0-based 主键需要显式开关；默认仍拒绝，负数永远拒绝。"""
+        vectors = np.zeros((2, 2), dtype=np.float32)
+        ids, _ = align_vectors(
+            {"0": 0, "1": 1}, vectors, label="user", allow_zero=True
+        )
+        assert ids == [0, 1]
+        with pytest.raises(ValueError, match="正整数"):
+            align_vectors({"0": 0, "1": 1}, vectors, label="user")
+        with pytest.raises(ValueError, match="正整数"):
+            align_vectors(
+                {"-1": 0}, np.zeros((1, 2), dtype=np.float32), label="user", allow_zero=True
+            )
+
 
 class TestBundle:
     """bundle 读取：维度契约、归一化与可追溯指纹。"""

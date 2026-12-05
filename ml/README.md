@@ -77,6 +77,27 @@ python scripts/compare_slate_metrics.py \
 它只读 bundle 的 `user_embeddings.npy` / `note_embeddings.npy` / `id_mapping.json`，
 不需要 torch，并输出公共行数、各自可打分行数与逐指标差值。
 
+### 真实 bundle 的召回门禁
+
+`evaluate_recall.py` 默认要求 bundle 主键为正整数（与 pgvector 导出约束一致）。
+Qilin 等离线研究数据的 `user_idx` 从 0 开始，需要显式开关，不能默认放宽：
+
+```bash
+python scripts/evaluate_recall.py \
+  --bundle work/tt-deep \
+  --interactions <DATASETS_DIR>/Qilin/normalized/recommendation-v1/interactions.csv \
+  --allow-zero-based-ids --output-dir work/recall-qilin
+```
+
+门禁仍比较模型与热度基线的 NDCG@10 / Recall@50；`--allow-zero-based-ids` 只影响主键
+对齐，不改变指标口径，也不关闭「必须优于基线」检查。
+
+Qilin `tt-deep` 实测：纯双塔全目录召回**未通过**门禁（ndcg@10 0.000746 vs 热度
+0.009691，recall@50 0.003259 vs 0.029503）。同 bundle 的热度先验混合探针显示
+`cosine + 3×log1p(曝光)/max` 可把 ndcg@10 提到 0.00975、recall@50 提到 0.03006，
+但同时接近纯热度排序；因此当前结论是「先修训练，不把混合先验伪装成模型能力」。
+证据：[`verification/qilin-retrieval-recall-2026-12-05.json`](verification/qilin-retrieval-recall-2026-12-05.json)。
+
 ### 复现曝光感知对比实验（Qilin recommendation_train）
 
 ```bash

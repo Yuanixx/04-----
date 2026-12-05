@@ -1,0 +1,54 @@
+{
+  "schema": "recall-eval-v1",
+  "bundle": "E:\\datasets\\work\\tt-deep",
+  "interactions": "E:\\datasets\\Qilin\\normalized\\recommendation-v1\\interactions.csv",
+  "val_ratio": 0.2,
+  "ks": [
+    10,
+    20,
+    50
+  ],
+  "rows": {
+    "total": 1202542,
+    "train": 962032,
+    "validation": 240510
+  },
+  "positive_rows": 304836,
+  "items": 26860,
+  "users_in_bundle": 7820,
+  "users_evaluated": 3115,
+  "mean_truth_per_user": 4.3608,
+  "model": {
+    "recall@10": 0.001331,
+    "ndcg@10": 0.000746,
+    "recall@20": 0.001587,
+    "ndcg@20": 0.00077,
+    "recall@50": 0.003259,
+    "ndcg@50": 0.001192
+  },
+  "popularity_baseline": {
+    "recall@10": 0.010662,
+    "ndcg@10": 0.009691,
+    "recall@20": 0.016738,
+    "ndcg@20": 0.011468,
+    "recall@50": 0.029503,
+    "ndcg@50": 0.015169
+  },
+  "gates": {
+    "min_recall_at_20": 0.0,
+    "require_baseline_win": true,
+    "failures": [
+      "模型 ndcg@10=0.000746 未超过热度基线 0.009691",
+      "模型 recall@50=0.003259 低于热度基线 0.029503"
+    ],
+    "passed": false
+  },
+  "dataset_note": "Qilin recommendation_train canonical CSV, 0-based user_idx",
+  "allow_zero_based_ids": true,
+  "findings": [
+    "纯双塔全目录召回显著弱于热度基线：ndcg@10 0.000746 vs 0.009691，recall@50 0.003259 vs 0.029503",
+    "原因之一：用户-笔记余弦分布极窄（样本 std 0.032），模型排序信号弱",
+    "热度先验混合探针（同 bundle、同验证集）：alpha=1.5 时 ndcg@10=0.01027 > 基线但 recall@50=0.02893 < 基线；alpha=3 时 ndcg@10=0.00975、recall@50=0.03006 同时略优于基线",
+    "结论：当前两塔 bundle 不能直接上线为纯向量召回；先修训练（更长 epoch/负采样），混合热度先验只作为兜底方案"
+  ]
+}
