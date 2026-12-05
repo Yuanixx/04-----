@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import warnings
 from pathlib import Path
-from typing import Sequence, TypedDict
+from typing import Callable, Sequence, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -83,6 +84,91 @@ EPS = 1e-8
 ITEM_VOCAB_CHOICES = ("positive", "all")
 NEGATIVE_MODE_CHOICES = ("in_batch", "exposure", "mixed")
 DEBIAS_CHOICES = ("none", "ips")
+LR_SCHEDULER_CHOICES = ("none", "cosine")
+
+
+def cosine_learning_rate(
+    step: int, total_steps: int, base_lr: float, min_lr: float
+) -> float:
+    """按余弦曲线把学习率从 ``base_lr`` 退火到 ``min_lr``。
+
+    Args:
+        step: 已完成的 ``optimizer.step()`` 次数；0 表示还没更新过参数。
+        total_steps: 计划总步数，等于 ``epochs × len(train_loader)``。
+        base_lr: 起点学习率，即 ``--lr``。
+        min_lr: 终点学习率，即 ``--min-lr``。
+
+    Returns:
+        float: 当前 step 的学习率。``total_steps <= 0``（空 loader）时退回
+        ``base_lr``，``step`` 超出总步数时按终点值截断，不做外推。
+
+    Note:
+        起点恒为 ``base_lr``、终点恒为 ``min_lr``，中间单调不增。这里手写曲线
+        而不依赖 torch 版本相关的 scheduler API，训练循环只需按 step 取当前值
+        写回 param_group。
+    """
+    if total_steps <= 0:
+        return float(base_lr)
+    progress = min(max(step, 0) / total_steps, 1.0)
+    return float(
+        min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+    )
+
+
+def build_lr_schedule(
+    mode: str, total_steps: int, base_lr: float, min_lr: float
+) -> Callable[[int], float] | None:
+    """按 ``--lr-scheduler`` 生成 step→lr 的闭包；``none`` 返回 None。
+
+    Args:
+        mode: ``LR_SCHEDULER_CHOICES`` 之一。
+        total_steps: 计划总步数。
+        base_lr: 起点学习率。
+        min_lr: 终点学习率。
+
+    Returns:
+        Callable[[int], float] | None: 输入已完成步数、返回当前学习率的闭包；
+        ``none`` 时为 None，表示不干预学习率（保持原有恒定 lr 行为）。
+
+    Raises:
+        ValueError: mode 不在 ``LR_SCHEDULER_CHOICES`` 里。
+    """
+    if mode not in LR_SCHEDULER_CHOICES:
+        raise ValueError(
+            f"lr_scheduler 必须是 {LR_SCHEDULER_CHOICES} 之一，实际 {mode!r}"
+        )
+    if mode == "none":
+        return None
+
+    def schedule(step: int) -> float:
+        """返回第 step 步之后应使用的学习率。"""
+        return cosine_learning_rate(step, total_steps, base_lr, min_lr)
+
+    return schedule
+
+
+def apply_learning_rate(optimizer: "torch.optim.Optimizer", lr: float) -> None:
+    """把学习率写回 optimizer 的每个 param_group，多 group 时保持一致。"""
+    for group in optimizer.param_groups:
+        group["lr"] = float(lr)
+
+
+def validate_training_options(
+    *, min_lr: float, grad_clip: float, lr_scheduler: str
+) -> None:
+    """校验学习率调度与梯度裁剪参数，非法值直接报错而不是静默忽略。
+
+    Raises:
+        ValueError: scheduler 取值未知、``min_lr`` 为负或 ``grad_clip`` 为负。
+    """
+    if lr_scheduler not in LR_SCHEDULER_CHOICES:
+        raise ValueError(
+            f"--lr-scheduler 必须是 {LR_SCHEDULER_CHOICES} 之一，实际 {lr_scheduler!r}"
+        )
+    if min_lr < 0:
+        raise ValueError(f"--min-lr 不能为负，实际 {min_lr}")
+    if grad_clip < 0:
+        raise ValueError(f"--grad-clip 不能为负（0 表示关闭裁剪），实际 {grad_clip}")
 
 
 class EncodedInteractions(TypedDict):
@@ -297,6 +383,24 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument(
+        "--lr-scheduler",
+        choices=LR_SCHEDULER_CHOICES,
+        default="none",
+        help="cosine 表示按 epochs × 步数把学习率从 --lr 余弦退火到 --min-lr",
+    )
+    parser.add_argument(
+        "--min-lr",
+        type=float,
+        default=1e-5,
+        help="cosine 调度的终点学习率",
+    )
+    parser.add_argument(
+        "--grad-clip",
+        type=float,
+        default=0.0,
+        help="梯度 L2 范数裁剪阈值；0 表示关闭裁剪",
+    )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument(
         "--item-vocab",
@@ -615,6 +719,9 @@ if HAS_TORCH:
         *,
         negative_mode: str = "in_batch",
         all_note_feats: torch.Tensor | None = None,
+        grad_clip: float = 0.0,
+        lr_schedule: Callable[[int], float] | None = None,
+        start_step: int = 0,
     ) -> float:
         """执行一个训练 epoch 的对比学习。
 
@@ -627,6 +734,12 @@ if HAS_TORCH:
                 曝光负例；``mixed`` 两者各占一半。
             all_note_feats: 物品特征全量表，``exposure``/``mixed`` 时按负例索引
                 取值；``in_batch`` 模式可为 None。
+            grad_clip: 梯度 L2 范数裁剪阈值；``> 0`` 时在 backward 后、step 前裁剪，
+                0 表示不裁剪。
+            lr_schedule: 输入已完成步数、返回当前学习率的闭包；None 表示学习率恒定
+                （``--lr-scheduler none``）。
+            start_step: 本 epoch 开始前已完成的 ``optimizer.step()`` 次数，用于让
+                cosine 调度跨 epoch 连续。
 
         Returns:
             float: 本 epoch 平均 loss；无 batch 时返回 0.0。
@@ -635,13 +748,14 @@ if HAS_TORCH:
             ValueError: 需要显式负例却没有提供物品特征表。
 
         Note:
-            副作用：更新模型参数；梯度清零/反传都在本函数内完成。
+            副作用：更新模型参数；梯度清零/反传/裁剪/学习率写回都在本函数内完成。
         """
         if negative_mode != "in_batch" and all_note_feats is None:
             raise ValueError("exposure/mixed 负例模式必须提供 all_note_feats")
         model.train()
         total_loss = 0.0
         batches = 0
+        completed_steps = start_step
         for user_ids, user_feats, note_ids, note_feats, weights, neg_ids in loader:
             user_ids = user_ids.to(device)
             user_feats = user_feats.to(device)
@@ -677,7 +791,12 @@ if HAS_TORCH:
                     )
 
             loss.backward()
+            if grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             optimizer.step()
+            if lr_schedule is not None:
+                completed_steps += 1
+                apply_learning_rate(optimizer, lr_schedule(completed_steps))
 
             total_loss += float(loss.item())
             batches += 1
@@ -909,6 +1028,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise ValueError(
             "双塔 batch_size 至少为 2，BatchNorm 和 batch 内负例都需要多个样本"
         )
+    validate_training_options(
+        min_lr=args.min_lr,
+        grad_clip=args.grad_clip,
+        lr_scheduler=args.lr_scheduler,
+    )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -983,12 +1107,26 @@ def main(argv: Sequence[str] | None = None) -> None:
     ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
 
+    # 调度总步数按 epochs × 每 epoch 的 batch 数（ceil(len(dataset)/batch)）计算，
+    # 与训练循环实际执行的 optimizer.step() 次数一致。
+    steps_per_epoch = len(train_loader)
+    total_steps = args.epochs * steps_per_epoch
+    lr_schedule = build_lr_schedule(
+        args.lr_scheduler, total_steps, args.lr, args.min_lr
+    )
+
     mlflow_run = tracked_run("two_tower_retrieval", args.version)
 
     print(
         f"在 {device} 上训练双塔模型，用户数 {len(encoded['user_to_idx'])}，"
         f"笔记数 {len(encoded['note_to_idx'])}，数据量 {len(dataset)}"
     )
+    if lr_schedule is not None:
+        print(
+            f"学习率调度 cosine：{args.lr:g} → {args.min_lr:g}，共 {total_steps} 步"
+        )
+    if args.grad_clip > 0:
+        print(f"梯度裁剪：clip_grad_norm_ = {args.grad_clip:g}")
 
     with mlflow_run:
         log_params(
@@ -1023,6 +1161,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                 device,
                 negative_mode=args.negative_mode,
                 all_note_feats=all_note_feats_tensor,
+                grad_clip=args.grad_clip,
+                lr_schedule=lr_schedule,
+                start_step=epoch * steps_per_epoch,
             )
             print(f"Epoch {epoch + 1}/{args.epochs} - 损失: {last_loss:.4f}")
             log_metrics({"train_loss": last_loss}, step=epoch)
@@ -1112,6 +1253,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "negative_mode": args.negative_mode,
                     "negatives_per_positive": args.negatives_per_positive,
                     "debias": args.debias,
+                    "lr_scheduler": args.lr_scheduler,
+                    "min_lr": args.min_lr,
+                    "grad_clip": args.grad_clip,
+                    "total_steps": int(total_steps),
                     "position_bias": propensity_report,
                     "baseline_tables": "skipped" if args.skip_baseline_tables else "written",
                 },
@@ -1127,6 +1272,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "epochs": args.epochs,
                     "batch_size": args.batch_size,
                     "lr": args.lr,
+                    "lr_scheduler": args.lr_scheduler,
+                    "min_lr": args.min_lr,
+                    "grad_clip": args.grad_clip,
                     "embedding_dim": args.embedding_dim,
                     "temperature": TEMPERATURE,
                     "item_vocab": args.item_vocab,
