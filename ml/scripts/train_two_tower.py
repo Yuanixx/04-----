@@ -302,12 +302,42 @@ if HAS_TORCH:
             out = self.note_tower(torch.cat([emb, note_feats], dim=1))
             return nn.functional.normalize(out, p=2, dim=1)
 
+    def mask_cross_user_positives(
+        logits: torch.Tensor, user_ids: torch.Tensor, fill: float = -1e4
+    ) -> torch.Tensor:
+        """把同一用户的其他正例列压到极小 logit，避免它们被当成负例。
+
+        Args:
+            logits: ``[B, C]`` 相似度矩阵，前 B 列是各行的正例。
+            user_ids: ``[B]`` 用户下标。
+            fill: 屏蔽位置使用的极小值。
+
+        Returns:
+            torch.Tensor: 屏蔽后的新张量（不原地修改入参）。
+
+        Note:
+            一个用户在一批里出现多条正例是正常现象（Qilin 平均每用户 13 条正例）。
+            旧实现把它们当负例，等于教模型把用户自己喜欢的东西推开；这里只屏蔽
+            「非对角线的同用户列」，对角线保持为目标。
+        """
+        batch = len(user_ids)
+        same_user = user_ids.unsqueeze(0) == user_ids.unsqueeze(1)
+        diagonal = torch.eye(batch, dtype=torch.bool, device=logits.device)
+        blocked = same_user & ~diagonal
+        if logits.size(1) > batch:
+            padding = torch.zeros(
+                (batch, logits.size(1) - batch), dtype=torch.bool, device=logits.device
+            )
+            blocked = torch.cat([blocked, padding], dim=1)
+        return logits.masked_fill(blocked, fill)
+
     def in_batch_softmax_loss(
         user_vecs: torch.Tensor,
         note_vecs: torch.Tensor,
         temperature: float = TEMPERATURE,
         weights: torch.Tensor | None = None,
         log_q: torch.Tensor | None = None,
+        user_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """在 batch 相似度矩阵上计算交叉熵。
 
@@ -321,6 +351,9 @@ if HAS_TORCH:
             weights: ``[B]`` 样本权重，None 表示等权。
             log_q: ``[B]`` 每个候选类的 ``log`` 采样概率（或任何能广播到
                 ``[B, B]`` 的形状）；None 表示不做纠偏，logits 与旧实现逐位一致。
+            user_ids: ``[B]`` 每条样本的用户下标；给出时把「同一用户的其他正例」
+                从负例里屏蔽掉。同一用户在一批里出现多条正例是正常现象，把它们
+                当负例会教模型把用户自己喜欢的东西推开。
 
         Returns:
             torch.Tensor: 标量损失。
@@ -333,6 +366,8 @@ if HAS_TORCH:
         logits = torch.mm(user_vecs, note_vecs.T) / temperature
         if log_q is not None:
             logits = logits - log_q.to(device=logits.device, dtype=logits.dtype)
+        if user_ids is not None:
+            logits = mask_cross_user_positives(logits, user_ids)
         labels = torch.arange(len(user_vecs), dtype=torch.long, device=user_vecs.device)
         per_row = nn.functional.cross_entropy(logits, labels, reduction="none")
         if weights is None:
@@ -348,6 +383,7 @@ if HAS_TORCH:
         temperature: float = TEMPERATURE,
         weights: torch.Tensor | None = None,
         log_q: torch.Tensor | None = None,
+        user_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """把「同用户曝光负例」拼进候选集后计算 softmax 交叉熵。
 
@@ -360,6 +396,7 @@ if HAS_TORCH:
             weights: ``[B]`` 样本权重，None 表示等权。
             log_q: ``[B + B*K]`` 与候选列一一对应的 ``log`` 采样概率（正例列在前、
                 负例按 ``[B, K]`` 展平在后），None 表示不纠偏。
+            user_ids: ``[B]`` 用户下标；给出时屏蔽「同一用户的其他正例」列。
 
         Returns:
             torch.Tensor: 标量损失。
@@ -376,6 +413,8 @@ if HAS_TORCH:
         logits = torch.mm(user_vecs, candidates.T) / temperature
         if log_q is not None:
             logits = logits - log_q.to(device=logits.device, dtype=logits.dtype)
+        if user_ids is not None:
+            logits = mask_cross_user_positives(logits, user_ids)
         if negative_vecs.size(1):
             padded = ~negative_mask.reshape(-1).to(torch.bool)
             if bool(padded.any()):
@@ -886,7 +925,7 @@ if HAS_TORCH:
             user_vecs = model.forward_user(user_ids, user_feats)
             note_vecs = model.forward_note(note_ids, note_feats)
             loss = in_batch_softmax_loss(
-                user_vecs, note_vecs, weights=weights, log_q=batch_log_q
+                user_vecs, note_vecs, weights=weights, log_q=batch_log_q, user_ids=user_ids
             )
 
             if negative_mode != "in_batch" and neg_ids.size(1):
@@ -914,6 +953,7 @@ if HAS_TORCH:
                         valid,
                         weights=weights,
                         log_q=candidate_log_q,
+                        user_ids=user_ids,
                     )
                     loss = (
                         exposure_loss
@@ -1421,6 +1461,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "debias": args.debias,
                     "logq_correction": bool(args.logq_correction),
                     "logq_alpha": args.logq_alpha,
+                    "mask_same_user_positives": True,
                     "export_min_positives": args.export_min_positives,
                     "export_filtered_items": int(export_filtered),
                     "num_exported_items": int(len(exported_note_to_idx)),
@@ -1455,6 +1496,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "debias": args.debias,
                     "logq_correction": bool(args.logq_correction),
                     "logq_alpha": args.logq_alpha,
+                    "mask_same_user_positives": True,
                     "export_min_positives": args.export_min_positives,
                 },
             )

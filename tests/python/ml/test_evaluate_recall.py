@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from scripts.evaluate_recall import (
+    build_eval_sets,
     check_gates,
     evaluate,
     main,
@@ -69,6 +70,24 @@ def _write_interactions(path: Path) -> Path:
     return path
 
 
+def _write_rows(path: Path, rows: list[str]) -> Path:
+    """按给定行写交互 CSV，便于精确控制验证段留出哪几个正例。"""
+    header = (
+        "user_id,note_id,event_type,timestamp,position,dwell_time,"
+        "category_id,author_id,device_id\n"
+    )
+    path.write_text(header + "\n".join(rows) + "\n", encoding="utf-8")
+    return path
+
+
+def _train_rows(count: int = 10) -> list[str]:
+    """训练段：count 行 note1 正反馈，时间戳 1..count，用户 1/2 交替。"""
+    return [
+        f"{1 if index % 2 == 0 else 2},1,like,{index + 1},0,0,1,9,ci"
+        for index in range(count)
+    ]
+
+
 class TestMetrics:
     """指标数学：命中数、全量召回口径与 NDCG 理想排序。"""
 
@@ -87,6 +106,18 @@ class TestMetrics:
         """已见物料必须从候选里剔除，否则会把记忆当召回。"""
         scores = np.array([0.9, 0.8, 0.7], dtype=np.float32)
         assert rank_items(scores, seen={0}, top_k=2) == [1, 2]
+
+    def test_recall_counts_unindexable_positives_as_misses(self):
+        """不可召回正例只进分母：命中 1 个、另有 1 个不可召回时 recall=0.5。"""
+        assert recall_at_k([1], {1}, unindexable=1) == pytest.approx(0.5)
+        assert recall_at_k([9], set(), unindexable=1) == pytest.approx(0.0)
+
+    def test_ndcg_ideal_length_includes_unindexable(self):
+        """理想排序长度按 min(总正例数, K) 算，不可召回正例会把 NDCG 压低。"""
+        full = ndcg_at_k([1, 2], {1, 2})
+        penalized = ndcg_at_k([1, 2], {1, 2}, ideal_len=3)
+        assert full == pytest.approx(1.0)
+        assert penalized < full
 
 
 class TestEvaluate:
@@ -130,6 +161,143 @@ class TestEvaluate:
 
         # 追加的 note1 属于训练已见，不应抬高 mean_truth_per_user。
         assert report["mean_truth_per_user"] == pytest.approx(1.0)
+
+
+class TestUnindexablePositives:
+    """不在 bundle 词表的留出正例不可召回，只能按 miss 计入分母。"""
+
+    def test_build_eval_sets_records_unindexable_per_user(self, tmp_path: Path):
+        """用户不在 bundle 的整套正例不评估；在 bundle 但物品缺失的按用户记账。"""
+        interactions = _write_rows(
+            tmp_path / "interactions.csv",
+            _train_rows()
+            + [
+                "1,99,like,100,0,0,1,9,ci",
+                "3,98,like,101,0,0,1,9,ci",
+            ],
+        )
+
+        sets = build_eval_sets(
+            interactions,
+            user_ids=[1, 2],
+            note_ids=[1, 2, 3],
+            val_ratio=0.2,
+        )
+
+        # 只有用户 1 的 note99 属于“在 bundle 的用户 + 不在词表的物品”。
+        assert sets["truth_unindexable"] == {1: 1}
+        assert sets["unindexable_positive_rows"] == 1
+        assert sets["positive_validation_rows"] == 2
+        # 用户 1 没有可召回正例但仍有正例，必须留在评估集合里（集合为空）。
+        assert sets["eval_truth"] == {1: set()}
+
+    def test_only_positive_unindexable_scores_zero(self, tmp_path: Path):
+        """唯一正例不可召回 → recall@K=0，且用户不会被当成“无正例”剔掉。"""
+        bundle = _write_bundle(tmp_path / "bundle")
+        interactions = _write_rows(
+            tmp_path / "interactions.csv",
+            _train_rows() + ["2,99,like,100,0,0,1,9,ci"],
+        )
+
+        report = evaluate(
+            bundle_dir=bundle,
+            interactions_path=interactions,
+            val_ratio=0.1,
+            ks=(1, 10),
+        )
+
+        assert report["users_evaluated"] == 1
+        assert report["unindexable_positive_rows"] == 1
+        assert report["unindexable_positive_ratio"] == pytest.approx(1.0)
+        assert report["mean_unindexable_per_user"] == pytest.approx(1.0)
+        assert report["mean_truth_per_user"] == pytest.approx(1.0)
+        assert report["model"]["recall@1"] == pytest.approx(0.0)
+        assert report["model"]["recall@10"] == pytest.approx(0.0)
+        assert report["model"]["ndcg@10"] == pytest.approx(0.0)
+        assert report["popularity_baseline"]["recall@10"] == pytest.approx(0.0)
+
+    def test_all_positives_indexable_keeps_metrics(self, tmp_path: Path):
+        """全部正例都在 bundle 时新字段为 0，原有指标保持原值。"""
+        bundle = _write_bundle(tmp_path / "bundle")
+        interactions = _write_interactions(tmp_path / "interactions.csv")
+
+        report = evaluate(
+            bundle_dir=bundle,
+            interactions_path=interactions,
+            val_ratio=0.2,
+            ks=(1, 2),
+        )
+
+        assert report["unindexable_positive_rows"] == 0
+        assert report["unindexable_positive_ratio"] == 0.0
+        assert report["mean_unindexable_per_user"] == 0.0
+        assert report["users_evaluated"] == 2
+        assert report["mean_truth_per_user"] == pytest.approx(1.0)
+        assert report["model"]["recall@1"] == pytest.approx(1.0)
+        assert report["model"]["ndcg@1"] == pytest.approx(1.0)
+        assert report["popularity_baseline"]["recall@1"] == pytest.approx(0.5)
+
+    def test_partial_unindexable_uses_full_denominator(self, tmp_path: Path):
+        """2 个可召回 + 1 个不可召回：recall 与 NDCG 的分母都是 3。"""
+        bundle = _write_bundle(tmp_path / "bundle")
+        interactions = _write_rows(
+            tmp_path / "interactions.csv",
+            _train_rows()
+            + [
+                "1,2,like,100,0,0,1,9,ci",
+                "1,3,like,101,0,0,1,9,ci",
+                "1,99,like,102,0,0,1,9,ci",
+            ],
+        )
+
+        report = evaluate(
+            bundle_dir=bundle,
+            interactions_path=interactions,
+            val_ratio=0.2,
+            ks=(1, 2, 10),
+        )
+
+        assert report["users_evaluated"] == 1
+        assert report["rows"] == {"total": 13, "train": 10, "validation": 3}
+        assert report["unindexable_positive_rows"] == 1
+        assert report["unindexable_positive_ratio"] == pytest.approx(1 / 3, abs=1e-6)
+        assert report["mean_unindexable_per_user"] == pytest.approx(1.0)
+        assert report["mean_truth_per_user"] == pytest.approx(3.0)
+        # 用户向量指向 note1（已见被剔除），因此 top-2 命中 note2/note3，note99 永远拿不到。
+        assert report["model"]["recall@1"] == pytest.approx(1 / 3)
+        assert report["model"]["recall@2"] == pytest.approx(2 / 3)
+        assert report["model"]["recall@10"] == pytest.approx(2 / 3)
+        assert report["popularity_baseline"]["recall@2"] == pytest.approx(2 / 3)
+        ideal = 1.0 + 1.0 / np.log2(3.0) + 0.5
+        assert report["model"]["ndcg@10"] == pytest.approx(
+            (1.0 + 1.0 / np.log2(3.0)) / ideal, abs=1e-6
+        )
+
+    def test_user_outside_bundle_not_counted(self, tmp_path: Path):
+        """用户不在 bundle 时其正例整体不评估，也不进不可召回统计。"""
+        bundle = _write_bundle(tmp_path / "bundle")
+        interactions = _write_rows(
+            tmp_path / "interactions.csv",
+            _train_rows()
+            + [
+                "1,99,like,100,0,0,1,9,ci",
+                "3,98,like,101,0,0,1,9,ci",
+            ],
+        )
+
+        report = evaluate(
+            bundle_dir=bundle,
+            interactions_path=interactions,
+            val_ratio=0.2,
+            ks=(1,),
+        )
+
+        # 验证段 2 行正反馈里只有用户 1 的那行算不可召回。
+        assert report["users_evaluated"] == 1
+        assert report["unindexable_positive_rows"] == 1
+        assert report["unindexable_positive_ratio"] == pytest.approx(0.5)
+        assert report["mean_unindexable_per_user"] == pytest.approx(1.0)
+        assert report["model"]["recall@1"] == pytest.approx(0.0)
 
 
 class TestGates:

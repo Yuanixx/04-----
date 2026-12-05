@@ -12,9 +12,16 @@
 2. 训练段的正反馈构成「已见集合」，评估时从候选里剔除——不剔除会把记忆当召回；
 3. 用户向量、笔记向量都取自导出到 pgvector 的同一份 bundle（已 L2 归一化），
    打分即余弦相似度；
-4. Recall@K = 命中数 / 该用户留出正样本数（标准全量召回口径，不做 min(pos,K) 截断）；
-   NDCG@K 用二元相关性；
-5. 热度基线用训练段正反馈计数排序，同样剔除已见集合，代表「不做个性化」的下限。
+4. Recall@K = 命中数 / (该用户可召回留出正例数 + 不可召回正例数)（标准全量召回口径，
+   不做 min(pos,K) 截断）；NDCG@K 用二元相关性，理想排序长度按 min(总正例数, K)；
+5. 不在 bundle 词表里的物品物理上不可召回：它们既不能算「命中」，也不能被当成「没有
+   正例」而剔出评估。凡是用户本身在 bundle 里、但留出正例物品不在词表的，一律先按
+   用户记账（``truth_unindexable``），再按 miss 计入 Recall/NDCG 的分母。所以不允许
+   通过裁剪候选（如导出口的 ``--export-min-positives``）把留出正例整批丢掉来抬高指标
+   —— 那部分正例只会从分母里的「可召回」挪到「不可召回」，指标不会凭空变好；
+   用户不在 bundle 时其整套正例都不参与评估（用户维度本来就不评估），也不进不可召回统计；
+6. 热度基线用训练段正反馈计数排序，同样剔除已见集合，代表「不做个性化」的下限；
+   基线必须与模型共用上面这套分母，否则两者的差距里会混进分母差异。
 
 门禁：默认要求模型的 NDCG@10 严格高于热度基线、Recall@50 不低于基线，
 并可加 Recall@20 绝对下限；不达标直接非零退出，由 CI 阻断。
@@ -137,8 +144,16 @@ def build_eval_sets(
 ) -> dict[str, Any]:
     """按时间切分构造训练已见集合与验证留出正样本。
 
+    口径: 验证段正反馈里「用户不在 bundle」的行整体不参与评估（用户维度不评估），
+    「用户在 bundle 但物品不在词表」的行单独记进 ``truth_unindexable``，后续按
+    必不命中计入分母——否则裁剪候选就能靠丢弃留出正例把指标刷上去。
+
     Returns:
-        dict: ``train_seen``（用户主键 → 笔记下标集合）、``eval_truth``（只保留有留出正样本的用户）、
+        dict: ``train_seen``（用户主键 → 笔记下标集合）、``eval_truth``（用户主键 →
+        可召回留出正例下标集合；唯一正例不可召回的用户也会保留，集合为空）、
+        ``truth_unindexable``（用户主键 → 不可召回留出正例行数）、
+        ``unindexable_positive_rows``（不可召回正例总行数）、
+        ``positive_validation_rows``（验证段正反馈总行数）、
         ``item_counts``（训练段正反馈计数，用于热度基线）与行列统计。
     """
     frame = validate_interactions(pd.read_csv(interactions_path), min_rows=10)
@@ -164,12 +179,22 @@ def build_eval_sets(
         item_counts[position] += 1.0
 
     eval_truth: dict[int, set[int]] = defaultdict(set)
+    truth_unindexable: dict[int, int] = defaultdict(int)
+    positive_validation_rows = 0
+    unindexable_positive_rows = 0
     for row in val_idx:
         if not mask[row]:
             continue
+        positive_validation_rows += 1
         user_id = int(user_column[row])
         note_id = int(note_column[row])
-        if user_id not in user_index or note_id not in note_index:
+        if user_id not in user_index:
+            continue
+        if note_id not in note_index:
+            # 物品不在 bundle 词表：不可召回。按用户记账，评估时当 miss 计入分母，
+            # 避免「没进候选」被当成「没这个正例」而静默抬高指标。
+            truth_unindexable[user_id] += 1
+            unindexable_positive_rows += 1
             continue
         position = note_index[note_id]
         # 训练段已见过的物料不算召回命中：这是防止“记忆当召回”的关键一步。
@@ -177,9 +202,18 @@ def build_eval_sets(
             continue
         eval_truth[user_id].add(position)
 
+    # 只有不可召回正例的用户仍要留在评估里：分母非零、分子为 0，才如实反映 miss。
+    evaluated_truth = {
+        user: set(eval_truth.get(user, ()))
+        for user in set(eval_truth) | set(truth_unindexable)
+        if eval_truth.get(user) or truth_unindexable.get(user)
+    }
     return {
         "train_seen": train_seen,
-        "eval_truth": {user: items for user, items in eval_truth.items() if items},
+        "eval_truth": evaluated_truth,
+        "truth_unindexable": dict(truth_unindexable),
+        "unindexable_positive_rows": int(unindexable_positive_rows),
+        "positive_validation_rows": int(positive_validation_rows),
         "item_counts": item_counts,
         "rows": {
             "total": int(len(frame)),
@@ -212,16 +246,32 @@ def rank_items(
     return picked
 
 
-def recall_at_k(ranking: Sequence[int], truth: set[int]) -> float:
-    """命中数 / 留出正样本数；没有正样本时返回 0（调用方已过滤该情形）。"""
-    if not truth:
+def recall_at_k(
+    ranking: Sequence[int], truth: set[int], *, unindexable: int = 0
+) -> float:
+    """命中数 / 留出正样本总数；``unindexable`` 是不可召回正例，按 miss 计入分母。
+
+    分母 = 可召回留出的去重物品数 + 不可召回正例行数；两者都为 0 时返回 0
+    （调用方已过滤该情形）。不可召回正例必然不命中，所以只能拉低指标。
+    """
+    total = len(truth) + max(int(unindexable), 0)
+    if total <= 0:
         return 0.0
     hits = sum(1 for index in ranking if index in truth)
-    return hits / float(len(truth))
+    return hits / float(total)
 
 
-def ndcg_at_k(ranking: Sequence[int], truth: set[int]) -> float:
-    """二元相关性 NDCG@K；分母按 ``min(|truth|, K)`` 的理想排序计算。"""
+def ndcg_at_k(
+    ranking: Sequence[int],
+    truth: set[int],
+    *,
+    ideal_len: int | None = None,
+) -> float:
+    """二元相关性 NDCG@K；分母按 ``min(总正例数, K)`` 的理想排序计算（总正例数默认 ``|truth|``）。
+
+    ``ideal_len`` 用来把不可召回正例也算进理想排序长度（``min(总正例数, K)``），
+    使它们在 NDCG 里同样按 miss 计罚；不传时退化为 ``min(|truth|, 排序长度)``。
+    """
     if not truth or not ranking:
         return 0.0
     dcg = sum(
@@ -229,8 +279,8 @@ def ndcg_at_k(ranking: Sequence[int], truth: set[int]) -> float:
         for rank, index in enumerate(ranking)
         if index in truth
     )
-    ideal_len = min(len(truth), len(ranking))
-    ideal = sum(1.0 / math.log2(position + 2.0) for position in range(ideal_len))
+    length = min(len(truth), len(ranking)) if ideal_len is None else int(ideal_len)
+    ideal = sum(1.0 / math.log2(position + 2.0) for position in range(length))
     return dcg / ideal if ideal > 0 else 0.0
 
 
@@ -243,6 +293,10 @@ def evaluate(
     allow_zero_ids: bool = False,
 ) -> dict[str, Any]:
     """计算模型与热度基线在同一批用户上的 Recall@K / NDCG@K。
+
+    分母口径：每用户正例总数 = 可召回留出正例 + 不可召回正例（不在 bundle 词表）。
+    不可召回部分必然不命中，只进分母，所以裁剪候选无法靠丢弃留出正例抬高指标；
+    模型与热度基线共用同一个分母、同一套已见剔除，比较才公平。
 
     门禁固定读取 NDCG@10 / Recall@50 / Recall@20，因此无论调用方传入哪些 K，
     都会把这三个位置补进去，保证报告里永远存在门禁所需的键
@@ -261,6 +315,10 @@ def evaluate(
     eval_truth: Mapping[int, set[int]] = sets["eval_truth"]
     if not eval_truth:
         raise ValueError("验证段没有任何可评估的用户（留出正样本为空）")
+    truth_unindexable: Mapping[int, int] = sets["truth_unindexable"]
+
+    def unindexable_of(user: int) -> int:
+        return int(truth_unindexable.get(int(user), 0))
 
     user_index: Mapping[int, int] = sets["users"]
     evaluated_users = sorted(
@@ -288,17 +346,29 @@ def evaluate(
         block: dict[str, float] = {}
         for k in ks:
             recalls = [
-                recall_at_k(rankings[int(user)][:k], eval_truth[int(user)])
+                recall_at_k(
+                    rankings[int(user)][:k],
+                    eval_truth[int(user)],
+                    unindexable=unindexable_of(user),
+                )
                 for user in evaluated_users
             ]
             ndcgs = [
-                ndcg_at_k(rankings[int(user)][:k], eval_truth[int(user)])
+                ndcg_at_k(
+                    rankings[int(user)][:k],
+                    eval_truth[int(user)],
+                    ideal_len=min(
+                        len(eval_truth[int(user)]) + unindexable_of(user), k
+                    ),
+                )
                 for user in evaluated_users
             ]
             block[f"recall@{k}"] = round(float(np.mean(recalls)), 6)
             block[f"ndcg@{k}"] = round(float(np.mean(ndcgs)), 6)
         return block
 
+    unindexable_rows = int(sets["unindexable_positive_rows"])
+    positive_validation_rows = int(sets["positive_validation_rows"])
     return {
         "schema": REPORT_SCHEMA_VERSION,
         "bundle": str(bundle_dir),
@@ -310,8 +380,29 @@ def evaluate(
         "items": len(note_ids),
         "users_in_bundle": len(user_ids),
         "users_evaluated": len(evaluated_users),
+        # 所有用户（含只有一个不可召回正例的用户）都算进来，与召回分母一致。
         "mean_truth_per_user": round(
-            float(np.mean([len(eval_truth[int(u)]) for u in evaluated_users])), 4
+            float(
+                np.mean(
+                    [
+                        len(eval_truth[int(u)]) + unindexable_of(u)
+                        for u in evaluated_users
+                    ]
+                )
+            ),
+            4,
+        ),
+        "unindexable_positive_rows": unindexable_rows,
+        "unindexable_positive_ratio": (
+            round(unindexable_rows / float(positive_validation_rows), 6)
+            if positive_validation_rows
+            else 0.0
+        ),
+        "mean_unindexable_per_user": round(
+            float(
+                np.mean([unindexable_of(u) for u in evaluated_users])
+            ),
+            4,
         ),
         "model": score_block(model_ranking),
         "popularity_baseline": score_block(baseline_ranking),
