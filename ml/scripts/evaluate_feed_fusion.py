@@ -151,7 +151,9 @@ def vector_top_k(
         return {}
     if len(excluded_columns) > 0:
         scores[
-            np.asarray(sorted({int(column) for column in excluded_columns}), dtype=np.int64)
+            np.asarray(
+                sorted({int(column) for column in excluded_columns}), dtype=np.int64
+            )
         ] = -np.inf
     limit = min(int(top_k), int(scores.size))
     top = np.argpartition(-scores, limit - 1)[:limit]
@@ -348,7 +350,9 @@ def evaluate_feed_fusion(
     item_counts: np.ndarray = sets["item_counts"]
     user_index: Mapping[int, int] = sets["users"]
 
-    evaluated_users = sorted(int(user) for user in eval_truth if int(user) in user_index)
+    evaluated_users = sorted(
+        int(user) for user in eval_truth if int(user) in user_index
+    )
     order = sorted(
         range(len(universe)),
         key=lambda position: (-float(item_counts[position]), position),
@@ -462,10 +466,15 @@ def evaluate_feed_fusion(
         return round(pool_hits[name] / float(retrievable_truth), 6)
 
     # 融合配置：纯热度对照 + 并集热度排序 + RRF + 加权网格。
+    no_extra = {HOT_CHANNEL: 1.0, VECTOR_CHANNEL: 0.0, ITEMCF_CHANNEL: 0.0}
     configs: list[tuple[str, str, dict[str, float]]] = [
-        ("hot_only", "reference", {HOT_CHANNEL: 1.0, VECTOR_CHANNEL: 0.0, ITEMCF_CHANNEL: 0.0}),
-        ("union_hot_order", "control", {HOT_CHANNEL: 1.0, VECTOR_CHANNEL: 0.0, ITEMCF_CHANNEL: 0.0}),
-        (f"rrf(k={rrf_k})", "rrf", {HOT_CHANNEL: 1.0, VECTOR_CHANNEL: 1.0, ITEMCF_CHANNEL: 1.0}),
+        ("hot_only", "reference", dict(no_extra)),
+        ("union_hot_order", "control", dict(no_extra)),
+        (
+            f"rrf(k={rrf_k})",
+            "rrf",
+            {HOT_CHANNEL: 1.0, VECTOR_CHANNEL: 1.0, ITEMCF_CHANNEL: 1.0},
+        ),
     ]
     for weight_vector in weight_grid:
         for weight_itemcf in weight_grid:
@@ -484,7 +493,9 @@ def evaluate_feed_fusion(
             if kind == "reference":
                 rankings.append(list(channel_map[HOT_CHANNEL]))
             elif kind == "control":
-                rankings.append(fuse_union_hot_order(channel_map, hot_channel=HOT_CHANNEL))
+                rankings.append(
+                    fuse_union_hot_order(channel_map, hot_channel=HOT_CHANNEL)
+                )
             elif kind == "rrf":
                 rankings.append(fuse_rrf(channel_map, rrf_k=rrf_k))
             else:
