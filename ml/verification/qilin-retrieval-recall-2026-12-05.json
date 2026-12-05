@@ -45,10 +45,156 @@
   },
   "dataset_note": "Qilin recommendation_train canonical CSV, 0-based user_idx",
   "allow_zero_based_ids": true,
+  "runs": [
+    {
+      "name": "tt-deep",
+      "bundle": "E:\\datasets\\work\\tt-deep",
+      "config": {
+        "epochs": 2,
+        "batch_size": 512,
+        "lr": 0.003,
+        "item_vocab": "all",
+        "min_item_exposures": 5,
+        "negative_mode": "mixed",
+        "negatives_per_positive": 2,
+        "debias": "ips"
+      },
+      "model": {
+        "recall@10": 0.001331,
+        "ndcg@10": 0.000746,
+        "recall@20": 0.001587,
+        "ndcg@20": 0.00077,
+        "recall@50": 0.003259,
+        "ndcg@50": 0.001192
+      },
+      "gates_passed": false
+    },
+    {
+      "name": "tt-deep40",
+      "bundle": "E:\\datasets\\work\\tt-deep40",
+      "config": {
+        "epochs": 40,
+        "batch_size": 512,
+        "lr": 0.003,
+        "item_vocab": "all",
+        "min_item_exposures": 5,
+        "negative_mode": "mixed",
+        "negatives_per_positive": 2,
+        "debias": "ips",
+        "final_loss": 2.3253
+      },
+      "model": {
+        "recall@10": 0.001251,
+        "ndcg@10": 0.001123,
+        "recall@20": 0.002079,
+        "ndcg@20": 0.001384,
+        "recall@50": 0.006319,
+        "ndcg@50": 0.002576
+      },
+      "popularity_baseline": {
+        "recall@10": 0.010662,
+        "ndcg@10": 0.009691,
+        "recall@20": 0.016738,
+        "ndcg@20": 0.011468,
+        "recall@50": 0.029503,
+        "ndcg@50": 0.015169
+      },
+      "gates_passed": false,
+      "gates_failures": [
+        "模型 ndcg@10=0.001123 未超过热度基线 0.009691",
+        "模型 recall@50=0.006319 低于热度基线 0.029503"
+      ]
+    }
+  ],
+  "diagnostics": {
+    "source": "tt-deep40, 300 sample users",
+    "seen_items_top10_recall": 0.65065,
+    "train_pair_mean_cos": 0.329697,
+    "random_pair_mean_cos": -0.051747,
+    "cos_gap": 0.381444,
+    "user_pair_cos_std": 0.146323,
+    "note_pair_cos_std": 0.544381,
+    "note_vector_per_dim_std": 0.08835,
+    "user_vec_mean_norm": 1.0,
+    "zero_positive_items": 4346,
+    "zero_positive_item_share": 0.16171,
+    "zero_exposure_items": 0,
+    "top10_zero_positive_share": 0.472552,
+    "zero_positive_item_mean_cos": 0.055712,
+    "positive_item_mean_cos": -0.072713,
+    "corr_mean_cos_log1p_train_positives": -0.49608,
+    "corr_mean_cos_log1p_train_exposures": -0.142799,
+    "within_positive_items_corr_train_positives": 0.198294,
+    "heldout_positive_mean_score": -0.0268,
+    "global_top50_overlap_with_popularity": 0,
+    "popularity_blend": {
+      "alpha_1.5": {
+        "ndcg@10": 0.00988,
+        "recall@50": 0.028107
+      },
+      "alpha_3.0": {
+        "ndcg@10": 0.0107,
+        "recall@50": 0.029306
+      }
+    }
+  },
+  "candidate_filter_probe": {
+    "note": "同一 tt-deep40 bundle、同一验证集，只改候选集合；留出正例损失 = 因物品被剔除而无法召回的比例",
+    "rows": [
+      {
+        "filter": "all",
+        "ndcg@10": 0.001123,
+        "ndcg@50": 0.002576,
+        "recall@10": 0.001251,
+        "recall@50": 0.006319,
+        "items_kept": 26860,
+        "truth_loss": 0.0
+      },
+      {
+        "filter": "train_positives>=1",
+        "ndcg@10": 0.001792,
+        "ndcg@50": 0.003784,
+        "recall@10": 0.001726,
+        "recall@50": 0.008655,
+        "items_kept": 22514,
+        "truth_loss": 0.048366
+      },
+      {
+        "filter": "train_positives>=5",
+        "ndcg@10": 0.001826,
+        "ndcg@50": 0.005285,
+        "recall@10": 0.001878,
+        "recall@50": 0.013462,
+        "items_kept": 5831,
+        "truth_loss": 0.45053
+      },
+      {
+        "filter": "train_positives>=10",
+        "ndcg@10": 0.002503,
+        "ndcg@50": 0.006498,
+        "recall@10": 0.002896,
+        "recall@50": 0.016523,
+        "items_kept": 2095,
+        "truth_loss": 0.671967
+      },
+      {
+        "filter": "train_exposures>=20",
+        "ndcg@10": 0.002068,
+        "ndcg@50": 0.005068,
+        "recall@10": 0.002416,
+        "recall@50": 0.012303,
+        "items_kept": 4366,
+        "truth_loss": 0.546231
+      }
+    ]
+  },
   "findings": [
-    "纯双塔全目录召回显著弱于热度基线：ndcg@10 0.000746 vs 0.009691，recall@50 0.003259 vs 0.029503",
-    "原因之一：用户-笔记余弦分布极窄（样本 std 0.032），模型排序信号弱",
-    "热度先验混合探针（同 bundle、同验证集）：alpha=1.5 时 ndcg@10=0.01027 > 基线但 recall@50=0.02893 < 基线；alpha=3 时 ndcg@10=0.00975、recall@50=0.03006 同时略优于基线",
-    "结论：当前两塔 bundle 不能直接上线为纯向量召回；先修训练（更长 epoch/负采样），混合热度先验只作为兜底方案"
+    "纯双塔全目录召回显著弱于热度基线：tt-deep 2 epoch ndcg@10 0.000746 vs 0.009691；40 epoch 仅到 0.001123 / recall@50 0.006319，仍差 8.6×/4.7×",
+    "40 epoch 明显改善已见物料记忆（top-10 召回训练正例 0.6507），但对留出正例没有泛化：正例对余弦 0.3297 vs 随机 -0.0517，留出正例在 top-10 的得分均值只有 -0.0268",
+    "候选污染：top-10 槽位 47.26% 落在训练窗口零正反馈物品上（4,346 个，占物品 16.17%）；这些物品平均余弦 +0.0557，有正反馈物品平均 -0.0727，模型把「没被互动过」当成了「可能喜欢」",
+    "相关系数必须按组读：全表 corr(平均余弦, log1p(训练正反馈))=-0.496、与 log1p(曝光)=-0.143，是零正反馈组与正反馈组的分组差；在正反馈物品组内符号反转为 +0.198，不存在贯穿全表的单调关系",
+    "仅靠候选过滤不是修复：过滤到训练正反馈≥10 可把 ndcg@10 提到 0.002503、recall@50 提到 0.016523，但代价是 67.2% 的留出正例不可召回；同等损失下仍远低于热度基线，提升主要来自短名单抬高概率的分母效应",
+    "根因指向特征编码：note 侧 32 维只填了前 4 维，曝光数按 /10000 归一后中位数只有 0.0008，物品特征近似常量；user 侧同样只有前 4 维，塔只能靠随机初始化的 id embedding 记忆训练正例，学不到流行度与类目偏好",
+    "结论：不能上线为纯向量召回。下一步是重做双塔侧特征（对数归一计数、平滑转化率、类目/作者偏好、新鲜度）并配合 logQ 纠偏与显式负例；热度混合只作为兜底"
   ]
 }

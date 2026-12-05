@@ -10,6 +10,10 @@
   互动」的笔记当显式负例，比只用 batch 内负例更接近真实曝光分布。
 - ``--debias ips``：按位置检视概率的倒数给正例加权，减轻「排得靠前所以被点」的
   位置偏差（见 ``exposure_bias`` 模块的识别假设）。
+- ``--logq-correction``：按训练窗口内的曝光频率做 sampled softmax 纠偏，每列
+  logit 减去 ``log q``，抑制高频物品因为在 batch 里被反复当负例而被压得过低。
+- ``--export-min-positives``：导出时剔除训练窗口内正反馈次数不足 N 次的物品，
+  避免零反馈物品占据召回候选。默认 0 表示不过滤。
 
 评估同时给出列表级 ``ndcg@k`` / ``recall@k``（按用户+时间戳还原请求），不再只看
 行级命中率。Torch 可选导入，但训练、评估和导出 embedding 都需要它。
@@ -65,19 +69,21 @@ from scripts.mlflow_tracker import (
     log_params,
 )
 from scripts.ranking_metrics import slate_metrics
+from scripts.two_tower_features import (
+    NOTE_FEATURE_DIM,
+    USER_FEATURE_DIM,
+    build_note_features,
+    build_user_features,
+)
 
 
 # 基线常量会在适用时写入 artifact metadata，便于复现实验。
-USER_FEAT_DIM = 32
-NOTE_FEAT_DIM = 32
+# 特征宽度与构造口径由 two_tower_features 统一持有，塔维度直接跟随它。
+USER_FEAT_DIM = USER_FEATURE_DIM
+NOTE_FEAT_DIM = NOTE_FEATURE_DIM
 TEMPERATURE = 0.07  # in-batch softmax 温度系数，0.07 是对比学习常用值
 TOWER_HIDDEN_DIM = 128
 EVAL_BATCH_SIZE = 256
-USER_FEAT_NORM = 1000.0  # 用户交互数归一化分母
-USER_FEAT_UNIQUE_NOTE_NORM = 500.0
-USER_FEAT_DWELL_NORM = 300.0
-NOTE_FEAT_EXPOSURE_NORM = 10000.0  # 笔记曝光数归一化分母
-NOTE_FEAT_UNIQUE_USER_NORM = 5000.0
 # 文本数量级保护：in_batch_softmax_loss 的加权平均在权重全零时不能除零。
 EPS = 1e-8
 
@@ -169,6 +175,28 @@ def validate_training_options(
         raise ValueError(f"--min-lr 不能为负，实际 {min_lr}")
     if grad_clip < 0:
         raise ValueError(f"--grad-clip 不能为负（0 表示关闭裁剪），实际 {grad_clip}")
+
+
+def validate_correction_options(
+    *, logq_alpha: float, export_min_positives: int
+) -> None:
+    """校验 logQ 纠偏与导出过滤参数，非法值直接报错而不是静默忽略。
+
+    Args:
+        logq_alpha: 候选采样概率的加性平滑项，0 表示不平滑。
+        export_min_positives: 导出物品所需的最少正反馈次数，0 表示不过滤。
+
+    Raises:
+        ValueError: ``logq_alpha`` 为负（会让平滑概率变成负数，取对数无定义），
+            或 ``export_min_positives`` 为负（阈值下限就是 0）。
+    """
+    if logq_alpha < 0:
+        raise ValueError(f"--logq-alpha 不能为负，实际 {logq_alpha}")
+    if export_min_positives < 0:
+        raise ValueError(
+            "--export-min-positives 不能为负（0 表示不过滤），"
+            f"实际 {export_min_positives}"
+        )
 
 
 class EncodedInteractions(TypedDict):
@@ -279,13 +307,32 @@ if HAS_TORCH:
         note_vecs: torch.Tensor,
         temperature: float = TEMPERATURE,
         weights: torch.Tensor | None = None,
+        log_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """在 batch 相似度矩阵上计算交叉熵。
 
         对角线配对是正例，其余位置是负例；重复或相关物品不会被 mask。传入
         ``weights`` 时按样本加权（IPS 纠偏就靠这里改变每条正例的贡献）。
+
+        Args:
+            user_vecs: ``[B, D]`` 用户向量。
+            note_vecs: ``[B, D]`` 候选笔记向量，第 j 列是第 j 个候选类。
+            temperature: softmax 温度。
+            weights: ``[B]`` 样本权重，None 表示等权。
+            log_q: ``[B]`` 每个候选类的 ``log`` 采样概率（或任何能广播到
+                ``[B, B]`` 的形状）；None 表示不做纠偏，logits 与旧实现逐位一致。
+
+        Returns:
+            torch.Tensor: 标量损失。
+
+        Note:
+            sampled softmax 纠偏把每列 logit 减去 ``log q_j``：候选被采样得越频繁
+            （``q_j`` 越大），其 logit 被压得越低，抵消 batch 内高频物品被反复当作
+            负例造成的过度惩罚。``log_q`` 必须按候选列给出，不能按 batch 内位置。
         """
         logits = torch.mm(user_vecs, note_vecs.T) / temperature
+        if log_q is not None:
+            logits = logits - log_q.to(device=logits.device, dtype=logits.dtype)
         labels = torch.arange(len(user_vecs), dtype=torch.long, device=user_vecs.device)
         per_row = nn.functional.cross_entropy(logits, labels, reduction="none")
         if weights is None:
@@ -300,6 +347,7 @@ if HAS_TORCH:
         negative_mask: torch.Tensor,
         temperature: float = TEMPERATURE,
         weights: torch.Tensor | None = None,
+        log_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """把「同用户曝光负例」拼进候选集后计算 softmax 交叉熵。
 
@@ -310,6 +358,8 @@ if HAS_TORCH:
             negative_mask: ``[B, K]`` bool，False 表示该位置是补齐用的无效负例。
             temperature: softmax 温度。
             weights: ``[B]`` 样本权重，None 表示等权。
+            log_q: ``[B + B*K]`` 与候选列一一对应的 ``log`` 采样概率（正例列在前、
+                负例按 ``[B, K]`` 展平在后），None 表示不纠偏。
 
         Returns:
             torch.Tensor: 标量损失。
@@ -317,11 +367,15 @@ if HAS_TORCH:
         Note:
             候选列 = B 个正例 + B*K 个负例。第 i 行的目标是第 i 个正例；其它行的
             正例和全部负例都是负类。无效负例列被压到极小 logit，等价于不参与。
+            纠偏先按列减 ``log_q``、再压无效列，所以补齐位置不会因为减了 log_q
+            而重新变得可被选中。
         """
         batch = positive_vecs.size(0)
         flat_negatives = negative_vecs.reshape(batch * negative_vecs.size(1), -1)
         candidates = torch.cat([positive_vecs, flat_negatives], dim=0)
         logits = torch.mm(user_vecs, candidates.T) / temperature
+        if log_q is not None:
+            logits = logits - log_q.to(device=logits.device, dtype=logits.dtype)
         if negative_vecs.size(1):
             padded = ~negative_mask.reshape(-1).to(torch.bool)
             if bool(padded.any()):
@@ -431,6 +485,23 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         choices=DEBIAS_CHOICES,
         default="none",
         help="ips 表示按位置检视概率的倒数加权正例",
+    )
+    parser.add_argument(
+        "--logq-correction",
+        action="store_true",
+        help="按训练窗口内曝光频率做 sampled softmax 纠偏（logit 减 log q）",
+    )
+    parser.add_argument(
+        "--logq-alpha",
+        type=float,
+        default=1.0,
+        help="logQ 纠偏的加性平滑项，避免曝光为 0 的物品 log(0)",
+    )
+    parser.add_argument(
+        "--export-min-positives",
+        type=int,
+        default=0,
+        help="导出时剔除训练窗口内正反馈次数低于该值的物品；0 表示不过滤",
     )
     parser.add_argument(
         "--skip-baseline-tables",
@@ -552,56 +623,11 @@ def encode_interactions(
     user_to_idx = {v: i for i, v in enumerate(user_values)}
     note_to_idx = {v: i for i, v in enumerate(note_values)}
 
-    # 用户特征按 key 一次 groupby 聚合。
-    # 旧实现是「每个用户扫一遍全表」，复杂度 O(用户数 × 行数)：Qilin 1,202,542 行
-    # × 10,297 用户已经跑不完，583,208 笔记那一侧更是天文数字。这里改成按 key
-    # 聚合一趟，复杂度 O(行数)，特征口径与旧实现逐项一致。
-    user_keys = data["user_id"].astype(str)
-    note_keys = data["note_id"].astype(str)
-    positive_rows = pd.Series(
-        positive_mask(data).astype(np.float64), index=data.index
-    )
-    user_agg = pd.DataFrame(
-        {
-            "interactions": data.groupby(user_keys, sort=False).size(),
-            "unique_notes": data.groupby(user_keys, sort=False)["note_id"].nunique(),
-            "dwell_mean": data.groupby(user_keys, sort=False)["dwell_time"].mean(),
-            "positives": positive_rows.groupby(user_keys, sort=False).sum(),
-        }
-    ).reindex(pd.Index(user_values))
-    user_feats = np.zeros((len(user_to_idx), USER_FEAT_DIM), dtype=np.float32)
-    user_feats[:, 0] = user_agg["interactions"].fillna(0).to_numpy() / USER_FEAT_NORM
-    user_feats[:, 1] = (
-        user_agg["unique_notes"].fillna(0).to_numpy() / USER_FEAT_UNIQUE_NOTE_NORM
-    )
-    user_feats[:, 2] = np.divide(
-        user_agg["positives"].fillna(0).to_numpy(),
-        np.maximum(user_agg["interactions"].fillna(0).to_numpy(), 1),
-    )
-    user_feats[:, 3] = (
-        user_agg["dwell_mean"].fillna(0).to_numpy() / USER_FEAT_DWELL_NORM
-    )
-
-    note_agg = pd.DataFrame(
-        {
-            "exposures": data.groupby(note_keys, sort=False).size(),
-            "unique_users": data.groupby(note_keys, sort=False)["user_id"].nunique(),
-            "dwell_mean": data.groupby(note_keys, sort=False)["dwell_time"].mean(),
-            "positives": positive_rows.groupby(note_keys, sort=False).sum(),
-        }
-    ).reindex(pd.Index(note_values))
-    note_feats = np.zeros((len(note_to_idx), NOTE_FEAT_DIM), dtype=np.float32)
-    note_feats[:, 0] = note_agg["exposures"].fillna(0).to_numpy() / NOTE_FEAT_EXPOSURE_NORM
-    note_feats[:, 1] = (
-        note_agg["unique_users"].fillna(0).to_numpy() / NOTE_FEAT_UNIQUE_USER_NORM
-    )
-    note_feats[:, 2] = np.divide(
-        note_agg["positives"].fillna(0).to_numpy(),
-        np.maximum(note_agg["exposures"].fillna(0).to_numpy(), 1),
-    )
-    note_feats[:, 3] = (
-        note_agg["dwell_mean"].fillna(0).to_numpy() / USER_FEAT_DWELL_NORM
-    )
+    # 特征口径集中在 scripts/two_tower_features.py：曝光/请求做 log1p 归一、六标签
+    # 转化率做贝叶斯平滑、点击率按位置偏差做 IPS 纠偏，并用时间戳给出新鲜度与
+    # 用户时段偏好。这里只负责按词表顺序取矩阵，避免训练脚本再散落第二套公式。
+    user_feats = build_user_features(data, user_values)
+    note_feats = build_note_features(data, note_values)
 
     user_ids = pairs["user_id"].astype(str).map(user_to_idx).to_numpy(dtype=np.int64)
     note_ids = pairs["note_id"].astype(str).map(note_to_idx).to_numpy(dtype=np.int64)
@@ -709,6 +735,90 @@ def encode_evaluation_pairs(
     }
 
 
+def candidate_log_q(
+    data: pd.DataFrame, note_to_idx: dict[str, int], *, alpha: float = 1.0
+) -> np.ndarray:
+    """按训练窗口内的曝光频率估计每个候选物品的 ``log`` 采样概率。
+
+    采样分布用「全部曝光行」计数（不是只看正反馈）：batch 内的负例来自曝光分布，
+    softmax 的候选先验必须与这个分布一致，否则高频物品会因为反复出现在负例列上
+    被系统性地压低（Qilin 上表现为 item 平均余弦与 log1p(曝光数) 强负相关）。
+
+    Args:
+        data: 训练段交互表，行级曝光事实。
+        note_to_idx: 物品词表（真实 note id → 词表下标），决定向量顺序与长度 V。
+        alpha: 加性平滑项，``q_i = (count_i + alpha) / (sum(count) + alpha * V)``；
+            避免零曝光物品 ``log(0)``，也让分布向均匀回退。
+
+    Returns:
+        np.ndarray: 形状 ``[V]`` 的 float32 ``log q``，按词表下标对齐，指数后求和为 1。
+
+    Raises:
+        ValueError: ``alpha`` 为负。
+    """
+    if alpha < 0:
+        raise ValueError(f"logq alpha 不能为负，实际 {alpha}")
+    vocab_size = len(note_to_idx)
+    if vocab_size == 0:
+        return np.zeros(0, dtype=np.float32)
+    mapped = data["note_id"].astype(str).map(note_to_idx).dropna()
+    counts = np.bincount(
+        mapped.to_numpy(dtype=np.int64), minlength=vocab_size
+    ).astype(np.float64)
+    probabilities = (counts + alpha) / (counts.sum() + alpha * vocab_size)
+    return np.log(probabilities).astype(np.float32)
+
+
+def export_note_selection(
+    encoded: EncodedInteractions, min_positives: int = 0
+) -> tuple[np.ndarray, dict[str, int], int]:
+    """按训练窗口内的正反馈次数筛选导出物品，并给出重映射后的词表。
+
+    Args:
+        encoded: :func:`encode_interactions` 的输出。
+        min_positives: 导出所需的最少正反馈次数；0 表示不过滤。
+
+    Returns:
+        tuple[np.ndarray, dict[str, int], int]: 保留下来的原词表下标（升序，与
+        ``note_embeddings.npy`` 行严格一一对应）、重映射后的 ``note_id → 行号``
+        以及被剔除的物品数。
+
+    Raises:
+        ValueError: ``min_positives`` 为负。
+
+    Note:
+        正反馈口径复用 ``positive_mask``，与训练正例、曝光负例完全一致；用户侧
+        词表与向量不受影响。
+    """
+    if min_positives < 0:
+        raise ValueError(f"export_min_positives 不能为负，实际 {min_positives}")
+    note_to_idx = encoded["note_to_idx"]
+    vocab_size = len(note_to_idx)
+    if vocab_size == 0:
+        return np.zeros(0, dtype=np.int64), {}, 0
+
+    counts = np.zeros(vocab_size, dtype=np.int64)
+    data = encoded["data"]
+    if len(data):
+        mapped = (
+            data.loc[positive_mask(data), "note_id"]
+            .astype(str)
+            .map(note_to_idx)
+            .dropna()
+        )
+        indices = mapped.to_numpy(dtype=np.int64)
+        if indices.size:
+            counts += np.bincount(indices, minlength=vocab_size)
+
+    kept_indices = np.flatnonzero(counts >= int(min_positives)).astype(np.int64)
+    index_note = {value: key for key, value in note_to_idx.items()}
+    exported_mapping = {
+        index_note[int(vocab_index)]: row
+        for row, vocab_index in enumerate(kept_indices)
+    }
+    return kept_indices, exported_mapping, int(vocab_size - len(kept_indices))
+
+
 if HAS_TORCH:
 
     def _train_one_epoch(
@@ -719,6 +829,7 @@ if HAS_TORCH:
         *,
         negative_mode: str = "in_batch",
         all_note_feats: torch.Tensor | None = None,
+        log_q: torch.Tensor | None = None,
         grad_clip: float = 0.0,
         lr_schedule: Callable[[int], float] | None = None,
         start_step: int = 0,
@@ -734,6 +845,8 @@ if HAS_TORCH:
                 曝光负例；``mixed`` 两者各占一半。
             all_note_feats: 物品特征全量表，``exposure``/``mixed`` 时按负例索引
                 取值；``in_batch`` 模式可为 None。
+            log_q: ``[物品词表大小]`` 的 ``log`` 候选采样概率，按真实物品下标 gather
+                到候选列做 sampled softmax 纠偏；None 表示不纠偏（旧行为）。
             grad_clip: 梯度 L2 范数裁剪阈值；``> 0`` 时在 backward 后、step 前裁剪，
                 0 表示不裁剪。
             lr_schedule: 输入已完成步数、返回当前学习率的闭包；None 表示学习率恒定
@@ -752,6 +865,8 @@ if HAS_TORCH:
         """
         if negative_mode != "in_batch" and all_note_feats is None:
             raise ValueError("exposure/mixed 负例模式必须提供 all_note_feats")
+        if log_q is not None:
+            log_q = log_q.to(device=device, dtype=torch.float32)
         model.train()
         total_loss = 0.0
         batches = 0
@@ -764,10 +879,15 @@ if HAS_TORCH:
             weights = weights.to(device)
             neg_ids = neg_ids.to(device)
 
+            # 纠偏项必须按真实物品下标 gather：batch 内位置与物品下标无关。
+            batch_log_q = None if log_q is None else log_q[note_ids]
+
             optimizer.zero_grad()
             user_vecs = model.forward_user(user_ids, user_feats)
             note_vecs = model.forward_note(note_ids, note_feats)
-            loss = in_batch_softmax_loss(user_vecs, note_vecs, weights=weights)
+            loss = in_batch_softmax_loss(
+                user_vecs, note_vecs, weights=weights, log_q=batch_log_q
+            )
 
             if negative_mode != "in_batch" and neg_ids.size(1):
                 valid = neg_ids >= 0
@@ -777,12 +897,23 @@ if HAS_TORCH:
                     negative_vecs = model.forward_note(
                         safe_ids.reshape(-1), gathered.reshape(-1, gathered.size(-1))
                     ).reshape(user_vecs.size(0), neg_ids.size(1), -1)
+                    candidate_log_q = None
+                    if log_q is not None:
+                        # 候选列顺序与 exposure_softmax_loss 内部一致：正例在前。
+                        # 补齐的无效负例位置填 0，反正随后会被压到 -1e4。
+                        negative_log_q = torch.where(
+                            valid, log_q[safe_ids], torch.zeros_like(log_q[safe_ids])
+                        )
+                        candidate_log_q = torch.cat(
+                            [batch_log_q, negative_log_q.reshape(-1)]
+                        )
                     exposure_loss = exposure_softmax_loss(
                         user_vecs,
                         note_vecs,
                         negative_vecs,
                         valid,
                         weights=weights,
+                        log_q=candidate_log_q,
                     )
                     loss = (
                         exposure_loss
@@ -968,23 +1099,31 @@ if HAS_TORCH:
         encoded: EncodedInteractions,
         output_dir: Path,
         device: torch.device,
+        note_indices: np.ndarray | None = None,
     ) -> tuple[Path, Path]:
-        """导出全量用户和笔记 embedding 为 npy 文件，给召回服务用。
+        """导出用户和笔记 embedding 为 npy 文件，给召回服务用。
 
         Args:
             model: 训练完成的双塔模型。
             encoded: 编码结果，提供全量词表与特征。
             output_dir: 输出目录，必须已存在。
             device: 推理设备。
+            note_indices: 需要导出的原词表下标（升序）；None 表示导出全部物品。
+                传 :func:`export_note_selection` 的返回值即可做候选门控。
 
         Returns:
             tuple[Path, Path]: (user_embeddings.npy 路径, note_embeddings.npy
-            路径)；行序与词表索引一致，供 pgvector 按索引写入。
+            路径)；行序与 ``note_indices`` 顺序一致（默认即词表索引），供
+            pgvector 按索引写入。
 
         Note:
             副作用：向 output_dir 写入两个 npy 文件（覆盖同名文件）；
-            推理在 no_grad 下分批执行以控制显存峰值。
+            推理在 no_grad 下分批执行以控制显存峰值。只前向被保留的物品，
+            保证 npy 行数与导出映射条目数严格一致，不留悬空映射。
         """
+        if note_indices is None:
+            note_indices = np.arange(len(encoded["note_to_idx"]), dtype=np.int64)
+        note_indices = np.asarray(note_indices, dtype=np.int64)
         model.eval()
         with torch.no_grad():
             all_user_ids = torch.arange(
@@ -995,13 +1134,13 @@ if HAS_TORCH:
             )
             user_emb = model.forward_user(all_user_ids, all_user_feats).cpu().numpy()
 
-            all_note_ids = torch.arange(
-                len(encoded["note_to_idx"]), dtype=torch.long, device=device
+            note_ids = torch.as_tensor(note_indices, dtype=torch.long, device=device)
+            note_feats = torch.as_tensor(
+                encoded["all_note_features"][note_indices],
+                dtype=torch.float32,
+                device=device,
             )
-            all_note_feats = torch.tensor(
-                encoded["all_note_features"], dtype=torch.float32, device=device
-            )
-            note_emb = model.forward_note(all_note_ids, all_note_feats).cpu().numpy()
+            note_emb = model.forward_note(note_ids, note_feats).cpu().numpy()
 
         user_emb_path = output_dir / "user_embeddings.npy"
         note_emb_path = output_dir / "note_embeddings.npy"
@@ -1032,6 +1171,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         min_lr=args.min_lr,
         grad_clip=args.grad_clip,
         lr_scheduler=args.lr_scheduler,
+    )
+    validate_correction_options(
+        logq_alpha=args.logq_alpha,
+        export_min_positives=args.export_min_positives,
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1087,6 +1230,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         coverage = float((encoded["negative_ids"] >= 0).any(axis=1).mean())
         print(f"曝光负例覆盖：{coverage:.3f} 的正例至少有一条同用户负例")
     evaluation = encode_evaluation_pairs(validation_data, encoded)
+
+    # logQ 纠偏的候选采样分布只在训练窗口内估计，按真实物品下标对齐词表。
+    log_q_tensor: torch.Tensor | None = None
+    if args.logq_correction:
+        log_q_values = candidate_log_q(
+            train_data, encoded["note_to_idx"], alpha=args.logq_alpha
+        )
+        log_q_tensor = torch.as_tensor(log_q_values, dtype=torch.float32, device=device)
+        print(
+            f"logQ 纠偏：alpha={args.logq_alpha:g}，候选概率范围 "
+            f"q_min={math.exp(float(log_q_values.min())):.3e} "
+            f"q_max={math.exp(float(log_q_values.max())):.3e}"
+        )
 
     dataset = InteractionDataset(encoded)
     effective_batch_size = min(args.batch_size, len(dataset))
@@ -1161,6 +1317,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 device,
                 negative_mode=args.negative_mode,
                 all_note_feats=all_note_feats_tensor,
+                log_q=log_q_tensor,
                 grad_clip=args.grad_clip,
                 lr_schedule=lr_schedule,
                 start_step=epoch * steps_per_epoch,
@@ -1187,13 +1344,22 @@ def main(argv: Sequence[str] | None = None) -> None:
         }
         log_metrics({key: value for key, value in metrics.items()})
 
+        export_indices, exported_note_to_idx, export_filtered = (
+            export_note_selection(encoded, args.export_min_positives)
+        )
+        if export_filtered:
+            print(
+                f"导出候选门控：剔除 {export_filtered} 个正反馈不足 "
+                f"{args.export_min_positives} 次的物品，"
+                f"保留 {len(exported_note_to_idx)} 个"
+            )
         user_emb_path, note_emb_path = _export_embeddings(
-            model, encoded, args.output_dir, device
+            model, encoded, args.output_dir, device, note_indices=export_indices
         )
 
         id_mapping = {
             "user_id_to_idx": encoded["user_to_idx"],
-            "note_id_to_idx": encoded["note_to_idx"],
+            "note_id_to_idx": exported_note_to_idx,
             "embedding_dim": args.embedding_dim,
         }
         id_mapping_path = args.output_dir / "id_mapping.json"
@@ -1253,6 +1419,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "negative_mode": args.negative_mode,
                     "negatives_per_positive": args.negatives_per_positive,
                     "debias": args.debias,
+                    "logq_correction": bool(args.logq_correction),
+                    "logq_alpha": args.logq_alpha,
+                    "export_min_positives": args.export_min_positives,
+                    "export_filtered_items": int(export_filtered),
+                    "num_exported_items": int(len(exported_note_to_idx)),
                     "lr_scheduler": args.lr_scheduler,
                     "min_lr": args.min_lr,
                     "grad_clip": args.grad_clip,
@@ -1282,6 +1453,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "negative_mode": args.negative_mode,
                     "negatives_per_positive": args.negatives_per_positive,
                     "debias": args.debias,
+                    "logq_correction": bool(args.logq_correction),
+                    "logq_alpha": args.logq_alpha,
+                    "export_min_positives": args.export_min_positives,
                 },
             )
         )
