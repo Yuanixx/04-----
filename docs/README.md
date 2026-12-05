@@ -104,7 +104,7 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 2. 建真实离线 ItemCF/用户与物料 embedding，并关联 DVC/MLflow 版本。
 3. 修复 Web 的 demo 内容、真实 Feed 翻页与 refresh token；Admin live E2E 已入库并在 CI `admin-live-smoke` 运行，可继续扩展到故障与安全矩阵。
 4. MinIO 上传/匿名回放已接入并在 `recall-two-tower` 做真实对象存储验收（run 47444490327）；缩略图/转码、恶意文件扫描、孤儿清理仍未实现。
-5. 补 ES 索引写入链路（Kafka→ES、DLQ 重放、outbox 对账）的真实联调；启用态查询已由 CI `search-es` 覆盖。
+5. 为 ES 索引对账接入周期调度与告警：`reconcile_es.py` 已可对账 missing/stale/orphan（默认 dry-run）；Kafka→ES 写入、坏事件死信、毒丸重放与停放已在 CI `search-es` 真实 broker 上验收（run 47451875079），事务性 outbox 的单测已覆盖、真实 broker 链路待下一次 `search-es` 复验；启用态查询由同一 job 覆盖。
 6. 增加第二个业务接入场景，证明推荐核心不依赖 Moment 内容模型。
 7. 发布前增加 `LICENSE`、安全说明、贡献指南和版本兼容策略。
 
