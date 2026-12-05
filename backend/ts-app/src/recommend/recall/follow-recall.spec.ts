@@ -60,8 +60,8 @@ describe("FollowRecallTest", () => {
   // 预置：查询返回一条刚创建的笔记；步骤：recall；
   // 预期：noteId 透传、channelId=follow、score≈1（0 小时衰减）、inNetwork=true。
   it("marksFollowedAuthorCandidatesAsInNetwork", async () => {
-    const stub = new BuilderStub([{ id: 11, created_at: new Date() }]);
-    const db = { selectFrom: vi.fn(() => stub) } as unknown as Db;
+    const rows = [{ id: 11, created_at: new Date() }];
+    const db = rowsDb(rows);
 
     const result = await new FollowRecall(db).recall({
       userId: 7,
@@ -77,11 +77,22 @@ describe("FollowRecallTest", () => {
   });
 });
 
-/** 记录每次链式调用的方法名与实参；execute 返回构造时给定的行集。 */
+/** 返回固定行集的链式查询替身；比类构造器更直接，避免参数属性转译差异影响用例。 */
+function rowsDb(rows: unknown[]): Db {
+  const builder = {
+    innerJoin: () => builder,
+    select: () => builder,
+    where: () => builder,
+    orderBy: () => builder,
+    limit: () => builder,
+    execute: async () => ({ rows }),
+  };
+  return { selectFrom: () => builder } as unknown as Db;
+}
+
+/** 记录每次链式调用的方法名与实参；execute 返回空行集，findWhere/findLimit 供断言检索。 */
 class BuilderStub {
   private readonly calls: Array<[string, unknown[]]> = [];
-
-  constructor(private readonly rows: unknown[] = []) {}
 
   innerJoin(...args: unknown[]): this {
     this.calls.push(["innerJoin", args]);
@@ -109,7 +120,7 @@ class BuilderStub {
   }
 
   async execute(): Promise<{ rows: unknown[] }> {
-    return { rows: this.rows };
+    return { rows: [] };
   }
 
   findWhere(column: string, op: string): unknown[] | undefined {
