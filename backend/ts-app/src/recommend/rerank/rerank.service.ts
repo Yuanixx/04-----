@@ -23,15 +23,21 @@ export interface RerankedNote {
 }
 
 /**
- * 重排服务。先过滤已读及非 APPROVED + PUBLIC 候选，再混合排序分和指数新鲜度；随后用
- * 类目/标签相似度做 MMR 选择。作者上限作用于整批结果，类目上限作用于最近 5 个已选候选。
+ * 重排服务。先过滤已读及非 APPROVED + PUBLIC 候选，再混合排序分和指数新鲜度；随后对
+ * 同作者内容施加 X 式衰减 (1-floor)×decay^k+floor，并用类目/标签相似度做 MMR 选择。
+ * 作者硬上限作用于整批结果，类目上限作用于最近 5 个已选候选；关注作者候选可按配置加权。
  * 运营置顶只插入数据库中仍可推荐的笔记。用户偏好 Redis 读取失败时分别回退为空集合或默认尺度。
  */
 @Injectable()
 export class RerankService {
   private static readonly DEFAULT_MMR_LAMBDA = 0.6;
-  private static readonly DEFAULT_MAX_SAME_AUTHOR = 2;
+  /** 同作者第 k 条（从 0 计）的乘数下降为 (1-floor)×decay^k + floor，复刻 X 的 author diversity decay。 */
+  private static readonly DEFAULT_AUTHOR_DIVERSITY_DECAY = 0.75;
+  private static readonly DEFAULT_AUTHOR_DIVERSITY_FLOOR = 0.25;
+  /** 衰减之外仍保留硬上限，作为「一个作者刷满整页」的最终防线；3 条给强内容留出空间。 */
+  private static readonly DEFAULT_MAX_SAME_AUTHOR = 3;
   private static readonly DEFAULT_MAX_SAME_CATEGORY = 2;
+  private static readonly DEFAULT_IN_NETWORK_BOOST = 1.0;
   private static readonly DEFAULT_OPERATION_EVERY = 10;
   private static readonly APPROVED = "APPROVED";
   private static readonly PUBLIC = "PUBLIC";
@@ -91,6 +97,38 @@ export class RerankService {
       ),
       RerankService.DEFAULT_MAX_SAME_CATEGORY,
     );
+    const authorDiversityEnabled = await this.runtimeConfig.getBoolean(
+      "rerank",
+      "authorDiversityEnabled",
+      true,
+    );
+    const authorDiversityDecay = this.clamp(
+      await this.runtimeConfig.getDouble(
+        "rerank",
+        "authorDiversityDecay",
+        RerankService.DEFAULT_AUTHOR_DIVERSITY_DECAY,
+      ),
+      0.01,
+      1.0,
+    );
+    const authorDiversityFloor = this.clamp(
+      await this.runtimeConfig.getDouble(
+        "rerank",
+        "authorDiversityFloor",
+        RerankService.DEFAULT_AUTHOR_DIVERSITY_FLOOR,
+      ),
+      0.0,
+      1.0,
+    );
+    const inNetworkBoost = this.clamp(
+      await this.runtimeConfig.getDouble(
+        "rerank",
+        "inNetworkBoost",
+        RerankService.DEFAULT_IN_NETWORK_BOOST,
+      ),
+      0.1,
+      5.0,
+    );
 
     const noteMap = new Map<number, NoteEntity>();
     for (const n of await this.noteRepository.findAllById(
@@ -111,11 +149,18 @@ export class RerankService {
 
       const tags = tagMap.get(r.noteId) ?? new Set<string>();
       const categoryId = n != null && n.category_id != null ? n.category_id : 0;
-      const authorId = n != null && n.user_id != null ? n.user_id : 0;
+      // 作者缺失时用负 noteId 占位，避免把一批「未知作者」当成同一个作者一起衰减/限流。
+      const authorId =
+        n != null && n.user_id != null ? n.user_id : -r.noteId;
 
       // 屏蔽偏好降权：命中屏蔽类目/作者时分数乘 0.3（与 Java 基线一致）。
       if (hiddenCats.has(categoryId)) score *= 0.3;
       if (hiddenAuthors.has(authorId)) score *= 0.3;
+
+      // 关注作者加权：对应 X 的 in-network 语义；默认 1.0 不改变线上排序，配置后才生效。
+      if (r.inNetwork === true && inNetworkBoost !== 1.0) {
+        score *= inNetworkBoost;
+      }
 
       if (n != null && n.created_at != null) {
         const ageHours = Math.max(
@@ -130,6 +175,13 @@ export class RerankService {
       candidates.push({ noteId: r.noteId, score, categoryId, authorId, tags });
     }
 
+    this.applyAuthorDiversity(
+      candidates,
+      authorDiversityEnabled,
+      authorDiversityDecay,
+      authorDiversityFloor,
+    );
+
     const mmrSelected = this.mmrSelect(candidates, ranked.length, mmrLambda);
     const fatigueFiltered = this.fatigueWindow(
       mmrSelected,
@@ -140,6 +192,52 @@ export class RerankService {
 
     // 多取 10 条作为 MMR/疲劳控制环节的淘汰缓冲，保证返回页大小稳定（与 Java 基线一致）。
     return results.slice(0, pageSize + 10);
+  }
+
+  /**
+   * X 的作者多样性衰减：按当前分降序统计「该作者是本次第几条」（k 从 0 开始），
+   * 第 k 条乘 `(1-floor)×decay^k + floor`。与硬上限不同，强内容的第 3、4 条仍可能
+   * 排在弱作者前面；floor 保证曝光不会衰减到 0。
+   */
+  private applyAuthorDiversity(
+    candidates: ScoredCandidate[],
+    enabled: boolean,
+    decay: number,
+    floor: number,
+  ): void {
+    if (!enabled || candidates.length < 2) {
+      return;
+    }
+    const order = candidates
+      .map((_, index) => index)
+      .sort((a, b) => {
+        const left = candidates[a];
+        const right = candidates[b];
+        // 下标来自 candidates 自身，守卫仅为满足 noUncheckedIndexedAccess。
+        if (left == null || right == null) return 0;
+        const diff = right.score - left.score;
+        if (diff !== 0) return diff;
+        return left.noteId - right.noteId;
+      });
+    const counts = new Map<number, number>();
+    for (const index of order) {
+      const candidate = candidates[index];
+      // index 来自 candidates 下标，守卫仅为满足 noUncheckedIndexedAccess。
+      if (candidate == null) continue;
+      const k = counts.get(candidate.authorId) ?? 0;
+      candidate.score *=
+        RerankService.authorDiversityMultiplier(decay, floor, k);
+      counts.set(candidate.authorId, k + 1);
+    }
+  }
+
+  /** X `diversity_multiplier` 的移植：k=0 返回 1，k 越大越接近 floor。 */
+  static authorDiversityMultiplier(
+    decay: number,
+    floor: number,
+    exponent: number,
+  ): number {
+    return (1.0 - floor) * Math.pow(decay, exponent) + floor;
   }
 
   private mmrSelect(

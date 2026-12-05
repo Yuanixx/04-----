@@ -18,6 +18,8 @@ export interface CandidateResult {
   noteId: number | null;
   score: number;
   sourceChannel: string;
+  /** 作者是否在关注列表内；跨通道去重时按「或」合并，只要 follow 通道命中过就是 true。 */
+  inNetwork?: boolean;
 }
 
 /**
@@ -36,6 +38,7 @@ export class CandidateSet {
       noteId: r.noteId,
       score: r.score,
       sourceChannel: r.channelId,
+      inNetwork: r.inNetwork === true,
     }));
   }
 }
@@ -118,8 +121,16 @@ export class RecallOrchestrator {
       const noteId = r.noteId;
       if (noteId == null) continue;
       const existing = deduped.get(noteId);
-      if (existing == null || compareCandidates(r, existing) < 0) {
+      if (existing == null) {
         deduped.set(noteId, r);
+      } else if (compareCandidates(r, existing) < 0) {
+        // 换胜者时保留 in-network 标记：follow 通道分数可能较低，但关注事实不能丢。
+        deduped.set(
+          noteId,
+          existing.inNetwork === true ? { ...r, inNetwork: true } : r,
+        );
+      } else if (r.inNetwork === true) {
+        existing.inNetwork = true;
       }
     }
 
@@ -156,7 +167,12 @@ export class RecallOrchestrator {
     return valid.map((result) => {
       const normalized =
         range > 1e-12 ? (result.score - min) / range : max > 0 ? 1.0 : 0.0;
-      return { noteId: result.noteId, channelId, score: normalized * weight };
+      return {
+        noteId: result.noteId,
+        channelId,
+        score: normalized * weight,
+        ...(result.inNetwork === true ? { inNetwork: true } : {}),
+      };
     });
   }
 

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RedisClient } from "../../redis/redis.provider";
 import { RecommendationConfigService } from "../config/recommendation-config.service";
 import type { NoteEntity } from "../repository/note.repository";
@@ -36,11 +36,31 @@ describe("RerankServiceTest", () => {
     async (_s: string, _k: string, defaultValue: number) => defaultValue,
   );
   const getLongList = vi.fn(async (): Promise<number[]> => []);
+  const getBoolean = vi.fn(
+    async (_s: string, _k: string, defaultValue: boolean) => defaultValue,
+  );
   const runtimeConfig = {
     getDouble,
     getInt,
     getLongList,
+    getBoolean,
   } as unknown as RecommendationConfigService;
+
+  // 共享 mock 会在用例间保留 mockImplementation，逐例恢复默认「返回调用方默认值」。
+  afterEach(() => {
+    getDouble.mockImplementation(
+      async (_s: string, _k: string, defaultValue: number) => defaultValue,
+    );
+    getInt.mockImplementation(
+      async (_s: string, _k: string, defaultValue: number) => defaultValue,
+    );
+    getBoolean.mockImplementation(
+      async (_s: string, _k: string, defaultValue: boolean) => defaultValue,
+    );
+    getLongList.mockResolvedValue([]);
+    findById.mockResolvedValue(null);
+    noteTagRepository.findByNoteIdIn.mockResolvedValue([] as never);
+  });
 
   /** 每个用例新建服务实例，避免 mock 状态互相污染。已看过滤器共用同一 Redis 替身：替身没有 call，
    * 能力探测失败后自动走精确 Set 回退，正好覆盖 RedisBloom 缺失时的降级路径。 */
@@ -124,10 +144,11 @@ describe("RerankServiceTest", () => {
     expect(result.map((r) => r.noteId)).toEqual([1, 3, 2]);
   });
 
-  // 测试点：同作者上限应作用于整批结果（默认每作者最多 2 条）。
+  // 测试点：同作者上限应作用于整批结果；作者多样性衰减先压低重复作者的第 2、3…条。
   // 预置：5 条候选全部来自同一作者、类目互不相同；步骤：rerank；
-  // 预期：只保留前 2 条——疲劳控制按作者累计计数，而不是只看相邻项。
-  it("capsTotalNotesPerAuthorAcrossTheWholeBatch", async () => {
+  // 预期：默认衰减 0.75/floor 0.25 + 硬上限 3，只保留前 3 条——衰减让第 4 条分数显著低于
+  // 其他作者，硬上限兜底防止单作者刷满整页。
+  it("appliesAuthorDiversityDecayAndCapsPerAuthor", async () => {
     // 清空标签夹具：上一用例写入的共享标签会改变 MMR 相似度，干扰本用例的排序前提。
     noteTagRepository.findByNoteIdIn.mockResolvedValue([] as never);
     findAllById.mockResolvedValue(
@@ -140,7 +161,51 @@ describe("RerankServiceTest", () => {
 
     const result = await createService().rerank(ranked, 9, "session", 20);
 
-    expect(result.map((r) => r.noteId)).toEqual([1, 2]);
+    expect(result.map((r) => r.noteId)).toEqual([1, 2, 3]);
+  });
+
+  // 测试点：作者多样性乘数必须是 X 的 (1-floor)×decay^k+floor。
+  // 预置：decay=0.75、floor=0.25；步骤：取 k=0..3；
+  // 预期：1 / 0.8125 / 0.671875 / 0.56640625，k=0 不衰减。
+  it("computesAuthorDiversityMultiplierLikeX", () => {
+    expect(RerankService.authorDiversityMultiplier(0.75, 0.25, 0)).toBeCloseTo(
+      1.0,
+      8,
+    );
+    expect(RerankService.authorDiversityMultiplier(0.75, 0.25, 1)).toBeCloseTo(
+      0.8125,
+      8,
+    );
+    expect(RerankService.authorDiversityMultiplier(0.75, 0.25, 2)).toBeCloseTo(
+      0.671875,
+      8,
+    );
+    expect(RerankService.authorDiversityMultiplier(0.75, 0.25, 3)).toBeCloseTo(
+      0.56640625,
+      8,
+    );
+  });
+
+  // 测试点：关注作者候选应按 rerank.inNetworkBoost 加权（X 的 in-network 语义）。
+  // 预置：笔记 1 非关注作者分数 0.6，笔记 2 关注作者分数 0.5，boost=2.0；
+  // 步骤：rerank；
+  // 预期：笔记 2 以 1.0 反超笔记 1 的 0.6（新鲜度同为 1 时）。
+  it("boostsInNetworkCandidatesByConfiguredFactor", async () => {
+    findAllById.mockResolvedValue([
+      note(1, "APPROVED", "PUBLIC"),
+      note(2, "APPROVED", "PUBLIC"),
+    ]);
+    getDouble.mockImplementation(async (_s: string, key: string, fallback: number) =>
+      key === "inNetworkBoost" ? 2.0 : fallback,
+    );
+    const ranked: RankedNote[] = [
+      { noteId: 1, finalScore: 0.6, scores: {}, inNetwork: false },
+      { noteId: 2, finalScore: 0.5, scores: {}, inNetwork: true },
+    ];
+
+    const result = await createService().rerank(ranked, 9, "session", 20);
+
+    expect(result.map((r) => r.noteId)).toEqual([2, 1]);
   });
 
   // 测试点：同类目上限按最近 5 条已选窗口生效（默认 2 条）。

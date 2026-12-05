@@ -111,6 +111,10 @@ describe("RankingServiceTest", () => {
       getDouble: vi.fn(async (_section: string, key: string) =>
         key === "ctrWeight" ? Number.NaN : -1.0,
       ),
+      getString: vi.fn(
+        async (_section: string, _key: string, defaultValue: string) =>
+          defaultValue,
+      ),
     } as unknown as RecommendationConfigService;
     const candidate: CandidateResult = {
       noteId: 42,
@@ -218,6 +222,109 @@ describe("RankingServiceTest", () => {
     ]);
     expect(result).toHaveLength(1);
   });
+
+  // 测试点：linear 模式复刻 X 的 Final Score=Σ(weight×P)，高价值动作（评论）能压过低 CTR 候选。
+  // 预置：41=评论 0.9/CTR 0.01，42=六目标全 0.2；步骤：linear 模式 rank；
+  // 预期：41 排在 42 前；分数除以正权重总和后与几何分同量纲，不会暗中改变新鲜度混合权重。
+  it("linearFusionRewardsHighValueActionsOverRawCtr", async () => {
+    vi.stubGlobal("fetch", fineFetchMock(xProfileBody()));
+
+    const service = new RankingService(
+      twoCandidateExtractor(),
+      linearRuntime(),
+      noExperiment(),
+      mlConfig(),
+    );
+
+    const result = await service.rank(7, [
+      { noteId: 41, score: 0.5, sourceChannel: "hot" },
+      { noteId: 42, score: 0.4, sourceChannel: "tag" },
+    ]);
+
+    expect(result.map((r) => r.noteId)).toEqual([41, 42]);
+    expect(result[0]?.finalScore).toBeGreaterThan(0.1);
+  });
+
+  // 测试点：同一个分数画像在几何模式下结论相反——几何平均会因 CTR 接近 0 而重罚 41。
+  // 预置：与 linear 用例相同的六目标概率；步骤：默认 geometric 模式 rank；
+  // 预期：42 排第一，证明两种融合不是同一种排序。
+  it("geometricFusionPenalizesAnyNearZeroTarget", async () => {
+    vi.stubGlobal("fetch", fineFetchMock(xProfileBody()));
+
+    const service = new RankingService(
+      twoCandidateExtractor(),
+      defaultRuntime(),
+      noExperiment(),
+      mlConfig(),
+    );
+
+    const result = await service.rank(7, [
+      { noteId: 41, score: 0.5, sourceChannel: "hot" },
+      { noteId: 42, score: 0.4, sourceChannel: "tag" },
+    ]);
+
+    expect(result.map((r) => r.noteId)).toEqual([42, 41]);
+  });
+
+  // 测试点：可选的负反馈头必须参与线性融合，并把候选压到正分偏移区（<0.001）。
+  // 预置：41/42 正目标完全相同，41 多一个 notInterested=0.5；
+  // 步骤：linear 模式 rank；预期：42 第一，41 的 finalScore 落入 (0,0.001)。
+  it("negativeFeedbackHeadsPenalizeCandidatesInLinearMode", async () => {
+    vi.stubGlobal(
+      "fetch",
+      fineFetchMock({
+        ctr: [0.2, 0.2],
+        like: [0.2, 0.2],
+        collect: [0.2, 0.2],
+        dwell: [0.2, 0.2],
+        comment: [0.2, 0.2],
+        share: [0.2, 0.2],
+        notInterested: [0.5, 0.0],
+      }),
+    );
+
+    const service = new RankingService(
+      twoCandidateExtractor(),
+      linearRuntime(),
+      noExperiment(),
+      mlConfig(),
+    );
+
+    const result = await service.rank(7, [
+      { noteId: 41, score: 0.5, sourceChannel: "hot" },
+      { noteId: 42, score: 0.4, sourceChannel: "tag" },
+    ]);
+
+    expect(result.map((r) => r.noteId)).toEqual([42, 41]);
+    expect(result[0]?.scores.notInterested).toBe(0.0);
+    expect(result[1]?.scores.notInterested).toBe(0.5);
+    expect(result[1]?.finalScore).toBeGreaterThan(0.0);
+    expect(result[1]?.finalScore).toBeLessThan(0.001);
+  });
+
+  // 测试点：linear 模式要同时读取六个正目标与五个负反馈的实验覆盖。
+  // 预置：实验覆盖恒 null；步骤：rank；预期：11 次覆盖查询且包含 notInterestedWeight。
+  it("linearModeConsultsNegativeWeightOverrides", async () => {
+    vi.stubGlobal("fetch", fineFetchMock(xProfileBody()));
+    const getOverride = vi.fn(async () => null);
+
+    const service = new RankingService(
+      twoCandidateExtractor(),
+      linearRuntime(),
+      { getOverride } as unknown as ExperimentAssignmentService,
+      mlConfig(),
+    );
+
+    await service.rank(7, [
+      { noteId: 41, score: 0.5, sourceChannel: "hot" },
+      { noteId: 42, score: 0.4, sourceChannel: "tag" },
+    ]);
+
+    expect(getOverride).toHaveBeenCalledTimes(11);
+    expect(getOverride.mock.calls.map((call) => call[2])).toContain(
+      "notInterestedWeight",
+    );
+  });
 });
 
 /** getDouble 恒返调用方默认值，模拟"运行时未配置任何融合权重"的环境。 */
@@ -225,6 +332,10 @@ function defaultRuntime(): RecommendationConfigService {
   return {
     getDouble: vi.fn(
       async (_section: string, _key: string, defaultValue: number) =>
+        defaultValue,
+    ),
+    getString: vi.fn(
+      async (_section: string, _key: string, defaultValue: string) =>
         defaultValue,
     ),
   } as unknown as RecommendationConfigService;
@@ -242,4 +353,58 @@ function mlConfig(): AppConfig {
   return {
     ml: { servingUrl: "http://ml-serving:8000" },
   } as unknown as AppConfig;
+}
+
+/** 两个候选的线性模式配置：fusionMode=linear，其余数值返回调用方默认值。 */
+function linearRuntime(): RecommendationConfigService {
+  return {
+    getDouble: vi.fn(
+      async (_section: string, _key: string, defaultValue: number) =>
+        defaultValue,
+    ),
+    getString: vi.fn(async (_section: string, key: string, defaultValue: string) =>
+      key === "fusionMode" ? "linear" : defaultValue,
+    ),
+  } as unknown as RecommendationConfigService;
+}
+
+/** 两个候选的批量特征抽取器：粗排 50 维、精排 500 维，尺寸符合契约。 */
+function twoCandidateExtractor(): FeatureExtractor {
+  return {
+    extractCoarseFeatures: vi.fn(async () => [
+      new Float32Array(50),
+      new Float32Array(50),
+    ]),
+    extractFineFeatures: vi.fn(async () => [
+      new Float32Array(500),
+      new Float32Array(500),
+    ]),
+    readNoteStats: vi.fn(async () => ({})),
+  } as unknown as FeatureExtractor;
+}
+
+/** 粗排固定 [0.5,0.4]；精排返回给定六目标数组，模拟 serving 的批量响应。 */
+function fineFetchMock(fine: Record<string, number[]>): ReturnType<typeof vi.fn> {
+  return vi.fn(async (input: string | URL | Request) => {
+    const url = String(input);
+    const body = url.endsWith("/v1/predict/coarse")
+      ? { scores: [0.5, 0.4] }
+      : fine;
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+}
+
+/** 41 号候选高评论低 CTR、42 号六目标均衡；用于证明两种融合模式的排序分歧。 */
+function xProfileBody(): Record<string, number[]> {
+  return {
+    ctr: [0.01, 0.2],
+    like: [0.2, 0.2],
+    collect: [0.2, 0.2],
+    dwell: [0.2, 0.2],
+    comment: [0.9, 0.2],
+    share: [0.2, 0.2],
+  };
 }

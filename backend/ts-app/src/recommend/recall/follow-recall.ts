@@ -63,6 +63,8 @@ export class FollowRecall implements RecallChannel {
           noteId: Number(row.id),
           channelId: this.channelId(),
           score,
+          // 这批候选的作者一定在关注列表内，供重排做 in-network 加权。
+          inNetwork: true,
         });
       }
       return results;

@@ -41,6 +41,27 @@ describe("RecallOrchestratorTest", () => {
     expect(result.results()[0].score).toBeCloseTo(1.0);
   });
 
+  // 测试点：跨通道去重必须保留 follow 通道的 in-network 事实，即使胜出的来源是其他通道。
+  // 预置：follow 给 note1 低分但带 inNetwork=true，vector 给同一条更高分；
+  // 步骤：execute；预期：来源保留 vector，inNetwork 仍为 true（用于重排关注加权）。
+  it("preservesInNetworkFlagWhenAnotherChannelWinsDedup", async () => {
+    const follow = channel("follow", [
+      { noteId: 1, channelId: "follow", score: 0.1, inNetwork: true },
+    ]);
+    const vector = channel("vector", [
+      { noteId: 1, channelId: "vector", score: 0.9 },
+    ]);
+
+    const result = await new RecallOrchestrator(
+      [follow, vector],
+      configMock(),
+      runtimeMock({ followWeight: 0.5, vectorWeight: 1.0 }),
+    ).execute(7, "session");
+
+    expect(result.results()[0].sourceChannel).toBe("vector");
+    expect(result.results()[0].inNetwork).toBe(true);
+  });
+
   // 测试点：某通道 recall 同步抛错时不得中止其他通道，只记零候选。
   // 预置：hot 通道 recall 直接 throw（执行器饱和）+ vector 正常；
   // 步骤：execute 并检查计数与结果；

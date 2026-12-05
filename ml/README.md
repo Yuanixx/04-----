@@ -98,6 +98,32 @@ python scripts/compare_slate_metrics.py --interactions $CSV \
 本轮五次配置与全部 caveat 见
 [`verification/qilin-exposure-recall-2026-12-05.json`](verification/qilin-exposure-recall-2026-12-05.json)。
 
+### 复现融合模式对比实验（几何 vs X 线性）
+
+`RankingService` 支持 `geometric` 与 `linear` 两种六目标融合。线性模式的权重来自
+X 公开推荐算法 `xai-org/x-algorithm` 的 `home-mixer/params/param.rs`（click=0.274、
+favorite=0.708、retweet=1.0、reply=5.0、share=2.118、dwell=0.05），负反馈头缺省为 0。
+切换默认模式前必须先在真实曝光上比较，而不是凭公式直觉：
+
+```bash
+CSV=<DATASETS_DIR>/Qilin/normalized/recommendation-v1/interactions.csv
+python scripts/fusion_experiment.py --interactions $CSV \
+  --max-train-rows 120000 --max-val-rows 40000 --epochs 2 \
+  --seeds 42,7,2026 \
+  --output verification/qilin-fusion-2026-12-05.json
+```
+
+口径：按 `request_id` 互斥切分（同一请求不会跨训练/验证）、特征统计只用训练段、
+两种模式共享同一个 DCN-V2 六目标模型的输出，只改融合公式；逐 seed 训练后报告
+CTR / like / collect / dwell / comment / share / 分级相关度的 NDCG@10 均值±标准差。
+
+Qilin 3 seed 结果：`linear` 相对 `geometric` 的 NDCG@10 在所有目标上一致变差
+（ctr −0.0221±0.0165、comment −0.0263±0.0095、分级相关度 −0.0221±0.0155）；
+绝对值为 geometric 0.5398 / linear 0.5177 / ctr-only 0.5094（分级相关度）。
+因此**默认仍为 `geometric`**；`linear` 保留为 `ranking.fusionMode` 的可配置实验模式。
+这说明「X 在用线性融合」不等于「线性融合在本项目数据上更好」，切换必须有本项目的证据。
+结果与 caveat 写入 [`verification/qilin-fusion-2026-12-05.json`](verification/qilin-fusion-2026-12-05.json)。
+
 ### 5. 启动推理服务
 ```bash
 MODEL_DIR=./models uvicorn serving.app:app --host 0.0.0.0 --port 8000

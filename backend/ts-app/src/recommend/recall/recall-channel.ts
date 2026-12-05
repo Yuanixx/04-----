@@ -16,11 +16,13 @@ export interface RecallContext {
   maxCandidates: number;
 }
 
-/** 单条路内候选，保留笔记 ID、来源通道与尚未跨路归一化的分数。 */
+/** 单条路内候选，保留笔记 ID、来源通道、尚未跨路归一化的分数，以及关注作者标记。 */
 export interface RecallResult {
   noteId: number | null;
   channelId: string;
   score: number;
+  /** true 表示作者在用户关注列表内；由 follow 通道标记，跨路去重时按「或」合并。 */
+  inNetwork?: boolean;
 }
 
 /** 召回通道契约。 */

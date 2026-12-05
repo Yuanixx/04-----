@@ -81,7 +81,9 @@ Top 500 进入固定 500 维特征。前 50 维复用 coarse；`fine-v2` 的后 
 
 Java 与 Python 共享 `coarse-v1` 和 `fine-v2`：3 组 golden（活跃用户、冷启动、大 ID 高量）的 50D coarse 与 450D fine extension 跨端 float32 逐位相等，且 fine 保持前 50D 不变。这个结果不覆盖 Redis/PG 实时读取与离线聚合的同快照/PIT 对齐，因此两个真实 bundle 仍只是待继续验收的 `candidate`；旧 `fine-hash-v1` 契约与其 ONNX 制品已作废，需按 `fine-v2` 重训。
 
-后端调用 `/v1/predict/fine`（同样走 `ml.servingUrl` 绝对地址）获取六目标分数。非 synthetic MovieLens DCN-V2 ONNX 已在 `recsys-model-serving-final` 返回六目标，`fine-v2` 的 500D 成功/499D 400 契约由 `mlops-contract` 与 `ml/scripts/verify_serving.py` 覆盖；但 Collect/Comment/Share 训练集零正样本，不能把对应输出当作有质量证据的预测。未挂载或调用失败时仍走可复现的统计降级。六目标按动态权重做几何融合：
+后端调用 `/v1/predict/fine`（同样走 `ml.servingUrl` 绝对地址）获取六目标分数。非 synthetic MovieLens DCN-V2 ONNX 已在 `recsys-model-serving-final` 返回六目标，`fine-v2` 的 500D 成功/499D 400 契约由 `mlops-contract` 与 `ml/scripts/verify_serving.py` 覆盖；但 Collect/Comment/Share 训练集零正样本，不能把对应输出当作有质量证据的预测。未挂载或调用失败时仍走可复现的统计降级。
+
+`ranking.fusionMode` 选择融合公式。默认 `geometric`：
 
 ```text
 score = ctr^0.20
@@ -92,7 +94,12 @@ score = ctr^0.20
       × share^0.05
 ```
 
-运行时权重会先校验并归一化；无效值回退到默认值。
+运行时权重会先校验并归一化；无效值回退到默认值。`linear` 模式复刻 X 公开推荐算法的
+`Σ weight×P(action)`，默认 ctr 0.274 / like 0.708 / collect 1.0 / dwell 0.05 /
+comment 5.0 / share 2.118，并可消费可选负反馈头（notInterested/report/muteAuthor/
+blockAuthor/notDwelled）；负分经 `(combined+negativeSum)/totalSum×0.001` 偏移到正区间，
+再除以正权重总和压回 0~1 量纲（除法单调，排序不变）。线性权重不做归一化。默认模式是否切换以 `ml/verification/qilin-fusion-2026-12-05.json`
+的离线证据为准，不能直接当线上增益。
 
 ## 重排与内容安全
 
@@ -101,13 +108,14 @@ score = ctr^0.20
 1. 从 DB 批量读取候选笔记，立即删除不存在、非 `APPROVED` 或非 `PUBLIC` 的内容。
 2. 精确过滤 `user:{userId}:read_notes`；当前是 Redis Set，不是 Bloom Filter。
 3. 对用户隐藏类目/作者降权。
-4. 根据真实 `created_at` 和可配置半衰期融合 freshness。
-5. 使用真实 category 和 tags 做 MMR；标签相似度为 Jaccard。
-6. 限制同作者总量，并在最近 5 条窗口内限制同类目数量。
-7. 按配置插入运营 pin；pin 也必须通过 `APPROVED + PUBLIC` 检查，且去重。
-8. Feed 聚合时再读一次 DB，防止 Session 生成后内容被拒绝、删除或改为私密。
+4. 对 follow 通道标记的关注作者候选按 `inNetworkBoost` 加权（默认 1.0）。
+5. 根据真实 `created_at` 和可配置半衰期融合 freshness。
+6. 使用真实 category 和 tags 做 MMR；标签相似度为 Jaccard。
+7. 同作者第 k 条按 `(1-floor)×decay^k+floor` 衰减（默认 0.75/0.25），再受作者硬上限与最近 5 条类目窗口限制。
+8. 按配置插入运营 pin；pin 也必须通过 `APPROVED + PUBLIC` 检查，且去重。
+9. Feed 聚合时再读一次 DB，防止 Session 生成后内容被拒绝、删除或改为私密。
 
-重排配置 `mmrLambda`、`maxSameAuthor`、`maxSameCategory`、`freshnessHalfLifeHours`、`operationPins`、`operationEvery` 都可由 `rec:config` 动态提供。
+重排配置 `mmrLambda`、`authorDiversityEnabled`、`authorDiversityDecay`、`authorDiversityFloor`、`maxSameAuthor`、`maxSameCategory`、`inNetworkBoost`、`freshnessHalfLifeHours`、`operationPins`、`operationEvery` 都可由 `rec:config` 动态提供。
 
 ## Feed 聚合
 
