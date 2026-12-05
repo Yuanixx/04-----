@@ -77,7 +77,7 @@ describe("FollowRecallTest", () => {
   });
 });
 
-/** 返回固定行集的链式查询替身；比类构造器更直接，避免参数属性转译差异影响用例。 */
+/** 返回固定行集的链式查询替身；Kysely 的 execute() 直接返回行数组，不是 { rows } 包装。 */
 function rowsDb(rows: unknown[]): Db {
   const builder = {
     innerJoin: () => builder,
@@ -85,7 +85,7 @@ function rowsDb(rows: unknown[]): Db {
     where: () => builder,
     orderBy: () => builder,
     limit: () => builder,
-    execute: async () => ({ rows }),
+    execute: async () => rows,
   };
   return { selectFrom: () => builder } as unknown as Db;
 }
@@ -119,8 +119,10 @@ class BuilderStub {
     return this;
   }
 
-  async execute(): Promise<{ rows: unknown[] }> {
-    return { rows: [] };
+  /** Kysely 的 execute() 直接返回行数组；返回 { rows } 会让生产代码在 for..of 处抛错，
+   * 老用例因此把「通道降级为空」误当成「查询条件正确」，这里按真实契约修正。 */
+  async execute(): Promise<unknown[]> {
+    return [];
   }
 
   findWhere(column: string, op: string): unknown[] | undefined {
