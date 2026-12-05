@@ -40,6 +40,7 @@ export interface DB extends Record<keyof typeof tables, never> {
   follow: tables.Follow;
   notification: tables.Notification;
   audit_task: tables.AuditTask;
+  search_outbox: tables.SearchOutbox;
   penalty: tables.Penalty;
   config_history: tables.ConfigHistory;
   ab_test_reports: tables.AbTestReports;

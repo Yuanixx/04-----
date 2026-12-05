@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { BusinessException } from "../../common/exceptions/business-exception";
 import type { Db } from "../../db/kysely";
-import type { KafkaPublisher } from "../../kafka/kafka-publisher";
+import type { SearchOutboxService } from "../../outbox/search-outbox.service";
 import type { NoteImageRepository } from "../repository/note-image.repository";
 import type { NoteRepository } from "../repository/note.repository";
 import type { NoteTagRepository } from "../repository/note-tag.repository";
@@ -22,7 +22,7 @@ describe("NoteService sensitive word gate", () => {
       {} as NoteImageRepository,
       {} as NoteTagRepository,
       { transaction } as unknown as Db,
-      { send: vi.fn() } as unknown as KafkaPublisher,
+      { enqueue: vi.fn() } as unknown as SearchOutboxService,
       new SensitiveWordMatcher(["违规推广"]),
     );
   }

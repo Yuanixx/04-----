@@ -7,7 +7,6 @@ import { Inject, Injectable, Optional } from "@nestjs/common";
 import type { Insertable, Kysely } from "kysely";
 import type { Note as NoteTable } from "../../db/db.types";
 import { DB, Db } from "../../db/kysely";
-import { KafkaPublisher } from "../../kafka/kafka-publisher";
 import { BusinessException } from "../../common/exceptions/business-exception";
 import { PageResult } from "../../common/dto/page-result";
 import { springPage, type SpringPage } from "../dto/spring-page";
@@ -24,6 +23,7 @@ import {
   type SensitiveWordScanner,
 } from "../../moderation/sensitive-word";
 import { AiAuditService } from "../../moderation/ai-audit/ai-audit.service";
+import { SearchOutboxService } from "../../outbox/search-outbox.service";
 
 const DEFAULT_VISIBILITY = "PUBLIC";
 const DEFAULT_STATUS = "PENDING";
@@ -44,7 +44,7 @@ const ALLOWED_STATUSES = new Set([
 /**
  * 笔记领域服务（对应 Java NoteService），协调笔记/图片/标签写入、审核任务以及
  * Kafka 领域事件，并为公开读取执行统一可见性门禁。创建和状态更新在数据库事务内执行，
- * Kafka 发送为尽力而为通知（无事务型 producer/outbox）。
+ * 索引事件与业务写入落在同一事务的 outbox 表中，提交即保证最终投递。
  *
  * 作者身份必须来自上游认证主体；公开调用者对非 APPROVED+PUBLIC 内容统一得到 404，
  * 避免枚举草稿、私密内容或审核状态。
@@ -56,7 +56,9 @@ export class NoteService {
     private readonly noteImageRepository: NoteImageRepository,
     private readonly noteTagRepository: NoteTagRepository,
     @Inject(DB) private readonly db: Db,
-    private readonly kafkaPublisher: KafkaPublisher,
+    // 事务性 outbox：索引事件在业务事务内落库，由后台 relay 投递，
+    // 取代原先事务提交后 fire-and-forget 的尽力投递（进程崩溃会丢事件）。
+    private readonly outbox: SearchOutboxService,
     // 敏感词扫描器：NoteModule 装配提供；单元测试可省略，省略时跳过内容安全前置拦截。
     @Optional()
     @Inject(SENSITIVE_WORD_MATCHER)
@@ -241,6 +243,19 @@ export class NoteService {
         }
       }
       await this.createAuditTask(saved.id, trx);
+      // 事件与业务写入同一事务：提交成功即保证 note_created 一定被投递，
+      // 不会再出现「笔记已入库、索引事件随进程崩溃丢失」的窗口。
+      await this.outbox.enqueue(trx, {
+        topic: "note_created",
+        messageKey: String(saved.id),
+        aggregateId: saved.id,
+        payload: {
+          noteId: saved.id,
+          userId: saved.user_id,
+          status: saved.status,
+          title: saved.title,
+        },
+      });
       return saved;
     });
     // AI 审核在事务提交后执行：写风险分/结论，必要时按配置自动分流。
@@ -252,7 +267,8 @@ export class NoteService {
       tags,
       imageMaps,
     );
-    await this.publishNoteCreated(ratified);
+    // note_created 只带 noteId，消费者会回读数据库拿最新快照，因此它已覆盖建索引；
+    // 这里补一条状态事件是为了把最终状态（可能是 AI 审核改写的）同步给行为域等下游。
     await this.publishStatusChanged(ratified);
     return ratified;
   }
@@ -293,17 +309,32 @@ export class NoteService {
   }
 
   /**
-   * 更新数据库状态并尝试发送状态事件。数据库事务与 Kafka 不原子；
+   * 更新数据库状态并写入状态事件。两者在同一事务内完成：
+   * 事件不再是提交后的尽力通知，而是与状态变更同生共死。
    * 本方法本身不校验管理员角色。
    */
   async updateNoteStatus(id: number, status: string): Promise<void> {
     const normalizedStatus = this.normalizeStatus(status);
     const note = await this.getNote(id);
-    const updated = await this.noteRepository.save({
-      ...note,
-      status: normalizedStatus,
+    await this.db.transaction().execute(async (trx) => {
+      const updated = await this.noteRepository.save(
+        {
+          ...note,
+          status: normalizedStatus,
+        },
+        trx,
+      );
+      await this.outbox.enqueue(trx, {
+        topic: "note_status_changed",
+        messageKey: String(updated.id),
+        aggregateId: updated.id,
+        payload: {
+          noteId: updated.id,
+          userId: updated.user_id,
+          status: updated.status,
+        },
+      });
     });
-    await this.publishStatusChanged(updated);
   }
 
   /** 分页查询所有 APPROVED 笔记；不附加 PUBLIC 条件，调用方不得直接用于匿名推荐结果。 */
@@ -412,23 +443,21 @@ export class NoteService {
       .execute();
   }
 
-  /** 尽力发送 note_created（对应 Java topic 名与事件结构）；不阻塞发布请求，broker 不可用时只告警。 */
-  private async publishNoteCreated(note: NoteRow): Promise<void> {
-    // fire-and-forget：与 Java KafkaTemplate.send 一致，投递延迟不得进入用户请求耗时。
-    void this.kafkaPublisher.send("note_created", String(note.id), {
-      noteId: note.id,
-      userId: note.user_id,
-      status: note.status,
-      title: note.title,
-    });
-  }
-
-  /** 尽力发送状态事件，以 noteId 为 key 保持同一笔记在 Kafka 分区内有序。 */
+  /**
+   * 补记一条状态事件。用于 AI 审核改写状态这类「业务事务提交后才知道最终值」的场景：
+   * 此时已无法并入原事务，但仍写 outbox 而不是直接发 Kafka，事件依旧不会丢
+   * （只是投递延迟由 relay 决定，而不是随请求立即发出）。
+   */
   private async publishStatusChanged(note: NoteRow): Promise<void> {
-    void this.kafkaPublisher.send("note_status_changed", String(note.id), {
-      noteId: note.id,
-      userId: note.user_id,
-      status: note.status,
+    await this.outbox.enqueue(this.db, {
+      topic: "note_status_changed",
+      messageKey: String(note.id),
+      aggregateId: note.id,
+      payload: {
+        noteId: note.id,
+        userId: note.user_id,
+        status: note.status,
+      },
     });
   }
 

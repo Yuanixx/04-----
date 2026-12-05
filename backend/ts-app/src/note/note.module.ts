@@ -6,7 +6,6 @@
 import { Module } from "@nestjs/common";
 import { Client } from "minio";
 import { APP_CONFIG, AppConfig } from "../config/app-config";
-import { KafkaPublisher } from "../kafka/kafka-publisher";
 import { MediaController } from "./controller/media.controller";
 import { NoteController } from "./controller/note.controller";
 import {
@@ -37,7 +36,6 @@ import { STORAGE_SERVICE, StorageService } from "./storage/storage.service";
     NoteRepository,
     NoteImageRepository,
     NoteTagRepository,
-    KafkaPublisher,
     {
       // 敏感词匹配器：内置基础词表 + 环境变量追加表，装配期一次性构建 Trie。
       provide: SENSITIVE_WORD_MATCHER,

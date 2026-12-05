@@ -159,6 +159,32 @@ export interface AuditTask {
   created_at: Timestamp;
 }
 
+/**
+ * 事务性 outbox：业务事务内落一行待投递事件，后台 relay 负责搬到 Kafka。
+ * 存在的理由：数据库提交与 broker 投递无法原子，进程在两者之间崩溃会让索引事件永久丢失。
+ * status 只允许 PENDING/PUBLISHED/FAILED（FAILED 不再自动重试，留给对账脚本人工重投）。
+ */
+export interface SearchOutbox {
+  id: Generated<number>;
+  /** 目标 Kafka topic，如 note_created / note_status_changed。 */
+  topic: string;
+  /** Kafka 分区 key，同一笔记的事件必须带相同的 key 才能保证分区内有序。 */
+  message_key: string;
+  /** 聚合根 ID（笔记 ID），供按笔记排查事件轨迹。 */
+  aggregate_id: number;
+  /** 事件体，jsonb 存储；relay 原样序列化后投递。 */
+  payload: Json;
+  /** 插入时省略即用 DEFAULT 'PENDING'（Generated 表示写侧可省、读侧是具体字符串）。 */
+  status: Generated<string>;
+  /** 插入时省略即 0；由 UPDATE 自增，写侧永远不需要给初值。 */
+  attempts: Generated<number>;
+  /** 下次可投递时间；投递失败后向后推移实现退避，未到期不会被 relay 取出。 */
+  available_at: Timestamp;
+  created_at: Timestamp;
+  published_at: Timestamp | null;
+  last_error: string | null;
+}
+
 /** 用户处罚记录（禁言/封禁等）：expires_at 可空表示永久处罚。 */
 export interface Penalty {
   id: Generated<number>;

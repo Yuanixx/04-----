@@ -1,12 +1,12 @@
 /**
  * @file admin-note.service.ts
  * @brief 管理端笔记操作服务：状态推进与删除（owning service，事务在此）。
- * @description updateNoteStatus 在事务内更新 note.status 并维护 updated_at；deleteNote 执行物理删除。作为笔记状态的唯一写入方，被审核流程复用；facade 只做转发，不复制 SQL。
+ * @description updateNoteStatus 在事务内更新 note.status 并维护 updated_at；deleteNote 执行物理删除。作为笔记状态的唯一写入方，被审核流程复用；facade 只做转发，不复制 SQL。状态事件与状态变更同事务写入 outbox，提交即保证最终投递。
  */
-import { Inject, Injectable, Optional } from "@nestjs/common";
+import { Inject, Injectable } from "@nestjs/common";
 import { BusinessException } from "../../common/exceptions/business-exception";
 import { SQL_EXECUTOR, SqlExecutor } from "../../db/sql-executor";
-import { KafkaPublisher } from "../../kafka/kafka-publisher";
+import { SearchOutboxService } from "../../outbox/search-outbox.service";
 
 // 笔记状态白名单：PENDING 待审 / APPROVED 通过 / REJECTED 驳回 / DELETED 删除。
 // 管理端改状态只允许落在这四个值内，规范化后统一大写再比对。
@@ -14,18 +14,16 @@ const NOTE_STATUSES = new Set(["PENDING", "APPROVED", "REJECTED", "DELETED"]);
 
 /**
  * 笔记管理查询、状态 mutation 和状态事件的 owner（对应 Java AdminNoteService）。
- * Kafka 可用性可选：不可用时仅告警跳过 note_status_changed 事件，不阻塞数据库提交。
+ * 状态事件不再走 fire-and-forget：它与状态 UPDATE 写在同一事务的 outbox 里，
+ * 事务提交就等于事件已持久化，随后由 relay 无条件投递。
  */
 @Injectable()
 export class AdminNoteService {
   constructor(
     // SQL 执行器：承载笔记查询、状态 UPDATE 与事务边界。
     @Inject(SQL_EXECUTOR) private readonly executor: SqlExecutor,
-    // Kafka 发布器刻意声明为可依赖注入（@Optional）：Kafka 未装配时注入 null，
-    // 状态变更仍可用，只是跳过事件发布——可用性优先于事件完整性。
-    @Optional()
-    @Inject(KafkaPublisher)
-    private readonly kafkaPublisher: KafkaPublisher | null,
+    // 事务性 outbox：状态事件与状态变更必须同生共死，否则提交后崩溃会丢事件。
+    private readonly outbox: SearchOutboxService,
   ) {}
 
   /** 分页读取带作者昵称的笔记，可选按 status 原值过滤。 */
@@ -69,17 +67,15 @@ export class AdminNoteService {
     return { items: notes, total: total ?? 0, page, size };
   }
 
-  /** 在数据库事务中更新笔记状态，事务提交后再发状态事件。 */
+  /** 在数据库事务中更新笔记状态，并在同一事务内写入状态事件。 */
   async updateNoteStatus(
     noteId: number,
     status: string | null | undefined,
   ): Promise<void> {
     // 先在事务外规范化并校验状态：非法输入直接 400，不浪费一次事务开启。
     const normalizedStatus = normalizeNoteStatus(status);
-    // 事务边界只包住数据库写入：事件必须在提交之后发，否则消费者回读数据库
-    // 可能仍看到旧状态（APPROVED 事件读到 PENDING 会被当成“不该建索引”而跳过，
-    // 且该事件已 ack，索引就永久缺失）。KafkaPublisher 是 fire-and-forget，
-    // 本来也不会因为发布失败回滚事务，把发布移出事务不损失任何强一致语义。
+    // 状态 UPDATE 与事件 INSERT 同一事务：此前事件在提交后才发，进程若在两步之间
+    // 崩溃，事件永久丢失、ES 索引再也补不回来。现在提交成功即等于事件已持久化。
     await this.executor.transaction(async (tx) => {
       // 状态落库同时刷新 updated_at，审核列表按时间排序才能体现最新动作。
       const updated = await tx.update(
@@ -90,16 +86,16 @@ export class AdminNoteService {
       if (updated === 0) {
         throw BusinessException.notFound("Note not found");
       }
+      await this.enqueueStatusEvent(tx, noteId, normalizedStatus);
     });
-    await this.publishStatusChanged(noteId, normalizedStatus);
     // 提交成功后才打运营日志，日志里的状态一定已持久化。
     console.info(`Note ${noteId} status updated to ${normalizedStatus}`);
   }
 
   /**
-   * 在调用方提供的事务执行器内更新笔记状态（审核抢占的联动路径，与 claim 同一事务）。
-   * 只写库不发事件：调用方必须在**自己的事务提交之后**调用 {@link publishStatusChanged}，
-   * 否则消费者可能读到未提交的旧状态。
+   * 在调用方提供的事务执行器内更新笔记状态并写入状态事件（审核抢占的联动路径）。
+   * 事件与本方法的状态 UPDATE 同在调用方事务中，调用方提交后由 relay 投递，
+   * 因此调用方不再需要「提交后再发布」这一步，也不存在发布时机错误的可能。
    */
   async updateNoteStatusWithin(
     executor: SqlExecutor,
@@ -109,7 +105,7 @@ export class AdminNoteService {
     // 与独立路径一致：先规范化，非法状态在进入调用方事务前就失败。
     const normalizedStatus = normalizeNoteStatus(status);
     // 不自开事务：复用调用方（审核 claim 流程）的事务执行器，
-    // 使"抢占审核任务"与"笔记转状态"要么同生要么同死。
+    // 使"抢占审核任务"、"笔记转状态"与"状态事件落库"要么同生要么同死。
     const updated = await executor.update(
       "UPDATE note SET status = ?, updated_at = NOW() WHERE id = ?",
       [normalizedStatus, noteId],
@@ -117,25 +113,23 @@ export class AdminNoteService {
     if (updated === 0) {
       throw BusinessException.notFound("Note not found");
     }
+    await this.enqueueStatusEvent(executor, noteId, normalizedStatus);
   }
 
   /**
-   * 发布 note_status_changed 状态事件；调用方必须保证数据库事务已提交。
-   * Kafka 未装配（null）时仅告警跳过：事件缺失可由下游对账弥补，
-   * 但不能阻塞已经提交的业务写入。
+   * 写一条 note_status_changed 到 outbox。
+   * message_key 用 noteId：同一笔记的事件进同一分区，保证下游按状态顺序消费。
    */
-  async publishStatusChanged(noteId: number, status: string): Promise<void> {
-    if (this.kafkaPublisher == null) {
-      console.warn(
-        `KafkaTemplate unavailable, skipped note_status_changed event for note ${noteId}`,
-      );
-      return;
-    }
-    // 以 String(noteId) 作消息 key：同一笔记的事件落入同一分区，保证下游按序消费。
-    // fire-and-forget：审核动作的响应耗时不受 broker 可用性影响。
-    void this.kafkaPublisher.send("note_status_changed", String(noteId), {
-      noteId,
-      status,
+  private async enqueueStatusEvent(
+    executor: SqlExecutor,
+    noteId: number,
+    status: string,
+  ): Promise<void> {
+    await this.outbox.enqueueViaExecutor(executor, {
+      topic: "note_status_changed",
+      messageKey: String(noteId),
+      aggregateId: noteId,
+      payload: { noteId, status },
     });
   }
 }

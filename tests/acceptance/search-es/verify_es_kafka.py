@@ -22,7 +22,7 @@
 检查项（全部通过才退出 0，输出 {checks:[{name,passed,detail}], passed}）：
 a. admin_login：ADMIN 账号登录拿 access token；
 b. pending_note_not_indexed：新笔记初始 PENDING，只发了 note_created，观察窗口内 ES 不得出现该文档；
-c. approve_indexes_via_kafka：管理端置 APPROVED 只写库 + 发 note_status_changed，
+c. approve_indexes_via_kafka：管理端置 APPROVED 只写库 + 写 outbox 事件，由 relay 投递，
    索引必须由消费者建立（ES 文档出现且 status=APPROVED、likeCount 为数字）；
 d. reject_removes_from_index：置 REJECTED 后消费者必须驱逐该文档；
 e. malformed_event_lands_in_dlq：往 note_created 投一条坏 JSON，search_index_dlq 必须出现
@@ -280,7 +280,7 @@ def publish_note(api_base: str, token: str, title: str, content: str) -> int | N
 
 
 def set_note_status(api_base: str, token: str, note_id: int, status: str) -> int:
-    """管理端改笔记状态；该端点只写库并发 note_status_changed，不直接碰 ES。"""
+    """管理端改笔记状态；该端点只写库，事件由事务性 outbox + relay 投递，不直接碰 ES。"""
     code, _ = http_json(
         f"{api_base}/api/v1/admin/notes/{note_id}/status",
         method="POST",

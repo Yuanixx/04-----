@@ -34,7 +34,12 @@ describe("AdminService", () => {
     redis = createMockRedis();
     refreshTokenStore = { revokeAll: vi.fn() };
     executor.update.mockResolvedValue(1);
-    noteService = new AdminNoteService(executor, null as never);
+    noteService = new AdminNoteService(
+      executor,
+      // outbox 桩：状态事件的落库不属于本用例关注点，但必须可调用，
+      // 否则「事件与状态同事务」这条链路会在断言事务次数前就断掉。
+      { enqueueViaExecutor: vi.fn().mockResolvedValue(undefined) } as never,
+    );
     userQueryService = new AdminUserQueryService(executor);
     configService = new AdminConfigService(
       redis as unknown as RedisClient,

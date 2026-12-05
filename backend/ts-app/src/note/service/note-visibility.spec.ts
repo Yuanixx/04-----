@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { BusinessException } from "../../common/exceptions/business-exception";
 import type { Db } from "../../db/kysely";
-import type { KafkaPublisher } from "../../kafka/kafka-publisher";
+import type { SearchOutboxService } from "../../outbox/search-outbox.service";
 import type { NoteRow } from "../domain/note";
 import type { NoteImageRow } from "../domain/note-image";
 import type { NoteImageRepository } from "../repository/note-image.repository";
@@ -56,13 +56,13 @@ describe("NoteService visibility gate", () => {
     const noteImageRepository = {} as unknown as NoteImageRepository;
     const noteTagRepository = {} as unknown as NoteTagRepository;
     const db = {} as unknown as Db;
-    const kafkaPublisher = { send: vi.fn() } as unknown as KafkaPublisher;
+    const outbox = { enqueue: vi.fn() } as unknown as SearchOutboxService;
     const noteService = new NoteService(
       noteRepository,
       noteImageRepository,
       noteTagRepository,
       db,
-      kafkaPublisher,
+      outbox,
     );
 
     await expect(noteService.getVisibleNote(11, null)).rejects.toBeInstanceOf(
@@ -88,13 +88,13 @@ describe("NoteService visibility gate", () => {
     const noteImageRepository = {} as unknown as NoteImageRepository;
     const noteTagRepository = {} as unknown as NoteTagRepository;
     const db = {} as unknown as Db;
-    const kafkaPublisher = { send: vi.fn() } as unknown as KafkaPublisher;
+    const outbox = { enqueue: vi.fn() } as unknown as SearchOutboxService;
     const noteService = new NoteService(
       noteRepository,
       noteImageRepository,
       noteTagRepository,
       db,
-      kafkaPublisher,
+      outbox,
     );
 
     await noteService.getVisibleUserNotes(7, 9, 0, 20);
@@ -141,13 +141,13 @@ describe("NoteService visibility gate", () => {
       findTagsByNoteId: vi.fn().mockResolvedValue(["java", "ranking"]),
     } as unknown as NoteTagRepository;
     const db = {} as unknown as Db;
-    const kafkaPublisher = { send: vi.fn() } as unknown as KafkaPublisher;
+    const outbox = { enqueue: vi.fn() } as unknown as SearchOutboxService;
     const noteService = new NoteService(
       noteRepository,
       noteImageRepository,
       noteTagRepository,
       db,
-      kafkaPublisher,
+      outbox,
     );
 
     const detail = await noteService.getVisibleNoteDetail(12, null);

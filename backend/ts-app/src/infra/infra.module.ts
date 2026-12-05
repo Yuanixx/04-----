@@ -13,6 +13,7 @@ import { KafkaPublisher } from "../kafka/kafka-publisher";
 import { REDIS, redisProvider } from "../redis/redis.provider";
 import { JwtTokenProvider } from "../security/jwt-token-provider";
 import { RefreshTokenStore } from "../security/refresh-token-store";
+import { SearchOutboxService } from "../outbox/search-outbox.service";
 
 /**
  * 全局基础设施模块：集中提供 DB/REDIS/KAFKA/SQL_EXECUTOR/KafkaPublisher 与 JWT 安全组件。
@@ -49,6 +50,9 @@ import { RefreshTokenStore } from "../security/refresh-token-store";
       inject: [APP_CONFIG],
     },
     RefreshTokenStore,
+    // 事务性 outbox：全局注册，因为事件发布点分布在 note / admin 等多个模块，
+    // 让各模块各自复制一套 relay 只会产生重复投递与不一致的重试策略。
+    SearchOutboxService,
   ],
   // @Global 不隐式导出 provider：其他模块要注入的令牌必须在此显式列出。
   exports: [
@@ -60,6 +64,7 @@ import { RefreshTokenStore } from "../security/refresh-token-store";
     KafkaPublisher,
     JwtTokenProvider,
     RefreshTokenStore,
+    SearchOutboxService,
   ],
 })
 export class InfraModule {}

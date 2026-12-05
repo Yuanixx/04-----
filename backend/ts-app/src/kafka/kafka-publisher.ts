@@ -56,25 +56,38 @@ export class KafkaPublisher {
     value: unknown,
   ): Promise<void> {
     try {
-      const payload = typeof value === "string" ? value : JSON.stringify(value);
-      // JSON.stringify 对 undefined 返回 undefined（而非字符串），kafkajs 不接受 null 消息体；
-      // 按尽力投递语义跳过并记录，避免把 undefined 塞进消息。
-      if (payload == null) {
-        console.warn(
-          `[kafka] send to ${topic} skipped: value serialized to null`,
-        );
-        return;
-      }
-      const producer = await this.getProducer();
-      if (!producer) {
-        return;
-      }
-      await producer.send({
-        topic,
-        messages: [{ key: key ?? undefined, value: payload }],
-      });
+      await this.deliver(topic, key, value);
     } catch (err) {
       console.warn(`[kafka] send to ${topic} failed:`, toErrorMessage(err));
     }
+  }
+
+  /**
+   * 与 {@link send} 相同的投递语义，但**向调用方抛错**：序列化为 null、producer 不可用、
+   * broker 未确认都以异常形式暴露。outbox relay 必须用这个入口——它需要用真实的
+   * broker ACK 来决定是否把 outbox 行标记为 PUBLISHED，吞异常的 send 会让投递失败
+   * 被误记为成功，事件就此永久丢失。
+   */
+  async deliver(
+    topic: string,
+    key: string | null | undefined,
+    value: unknown,
+  ): Promise<void> {
+    const payload = typeof value === "string" ? value : JSON.stringify(value);
+    // JSON.stringify 对 undefined 返回 undefined（而非字符串），kafkajs 不接受 null 消息体；
+    // 抛错而非静默跳过：调用方（outbox relay）据此把该行记为失败并保留原文。
+    if (payload == null) {
+      throw new Error(`value serialized to null for topic ${topic}`);
+    }
+    const producer = await this.getProducer();
+    // getProducer 连接失败时返回 null 且不抛错：这里必须转成异常，
+    // 否则 relay 会以为消息已发出并把 outbox 行标成 PUBLISHED。
+    if (!producer) {
+      throw new Error(`kafka producer unavailable for topic ${topic}`);
+    }
+    await producer.send({
+      topic,
+      messages: [{ key: key ?? undefined, value: payload }],
+    });
   }
 }

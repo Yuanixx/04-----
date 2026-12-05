@@ -465,3 +465,27 @@ CREATE INDEX IF NOT EXISTS idx_feed_exposure_note_time ON feed_exposure(note_id,
 CREATE UNIQUE INDEX IF NOT EXISTS uq_feed_exposure_user_event ON feed_exposure(user_id, event_id);
 CREATE INDEX IF NOT EXISTS idx_feed_exposure_client_time ON feed_exposure(user_id, exposed_at DESC) WHERE source = 'CLIENT';
 CREATE INDEX IF NOT EXISTS idx_feed_exposure_client_policy_time ON feed_exposure(policy_version, exposed_at DESC) WHERE source = 'CLIENT';
+
+-- 事务性 outbox，与迁移 V9 保持一致（新库直建 schema，旧库走迁移）。
+-- 业务事务内落一行待投递事件，relay 后台搬到 Kafka：进程在「提交后、投递前」崩溃时
+-- 事件不会丢，重启后继续投递，因此不再依赖 fire-and-forget 的尽力投递。
+CREATE TABLE IF NOT EXISTS search_outbox (
+    id           BIGSERIAL PRIMARY KEY,
+    topic        VARCHAR(64) NOT NULL,
+    message_key  VARCHAR(64) NOT NULL,
+    aggregate_id BIGINT NOT NULL,
+    payload      JSONB NOT NULL,
+    status       VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+    attempts     INT NOT NULL DEFAULT 0,
+    available_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    published_at TIMESTAMPTZ,
+    last_error   TEXT
+);
+ALTER TABLE search_outbox DROP CONSTRAINT IF EXISTS search_outbox_status_check;
+ALTER TABLE search_outbox ADD CONSTRAINT search_outbox_status_check
+    CHECK (status IN ('PENDING', 'PUBLISHED', 'FAILED'));
+CREATE INDEX IF NOT EXISTS idx_search_outbox_pending
+    ON search_outbox (available_at, id) WHERE status = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_search_outbox_aggregate
+    ON search_outbox (aggregate_id, id DESC);

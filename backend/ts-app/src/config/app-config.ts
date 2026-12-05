@@ -70,6 +70,17 @@ export interface AppConfig {
     enabled: boolean;
     uris: string[];
   };
+  /** 事务性 outbox 的 relay 参数：把业务事务内落库的事件搬到 Kafka。 */
+  outbox: {
+    /** 总开关：关闭后只写 outbox 不投递（用于纯读压测或排障），事件仍会积压在表里。 */
+    enabled: boolean;
+    /** 轮询间隔（毫秒）：越小延迟越低、空转越多；默认 1s 与索引的最终一致性目标匹配。 */
+    relayIntervalMs: number;
+    /** 单轮最多投递条数：限制单轮占用连接与 broker 的时间。 */
+    batchSize: number;
+    /** 单条事件的最大尝试次数：达到即置 FAILED，停止自动重试。 */
+    maxAttempts: number;
+  };
   storage: {
     /** 媒体存储后端：local=本地磁盘目录，minio=S3 兼容对象存储。 */
     type: "local" | "minio";
@@ -182,6 +193,29 @@ function envPort(
 }
 
 /**
+ * 解析正整数环境变量：缺失或非正整数时回退默认值并告警。
+ * 与 envPort 分开是因为 relay 间隔、批量大小等参数没有 65535 上界，
+ * 但同样不能接受 0 或负数（会导致轮询空转或取件永远为空）。
+ */
+function envPositiveInt(
+  raw: string | undefined,
+  name: string,
+  fallback: number,
+): number {
+  if (raw == null || raw.trim() === "") {
+    return fallback;
+  }
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    console.warn(
+      `[config] invalid ${name}="${raw}", falling back to ${fallback}`,
+    );
+    return fallback;
+  }
+  return parsed;
+}
+
+/**
  * 解析 [0,1] 区间阈值：缺失、非有限数或越界时回退默认值并告警，
  * 避免非法阈值让自动分流把整批内容判成同一结果。
  */
@@ -277,6 +311,25 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     elasticsearch: {
       enabled: esEnabled,
       uris: [env.SPRING_ELASTICSEARCH_URIS ?? "http://localhost:9200"],
+    },
+    outbox: {
+      // 默认开启：outbox 只在有事件写入时才查表，空表下的轮询是一条索引扫描。
+      enabled: env.APP_SEARCH_OUTBOX_ENABLED !== "false",
+      relayIntervalMs: envPositiveInt(
+        env.APP_SEARCH_OUTBOX_RELAY_INTERVAL_MS,
+        "APP_SEARCH_OUTBOX_RELAY_INTERVAL_MS",
+        1000,
+      ),
+      batchSize: envPositiveInt(
+        env.APP_SEARCH_OUTBOX_BATCH_SIZE,
+        "APP_SEARCH_OUTBOX_BATCH_SIZE",
+        100,
+      ),
+      maxAttempts: envPositiveInt(
+        env.APP_SEARCH_OUTBOX_MAX_ATTEMPTS,
+        "APP_SEARCH_OUTBOX_MAX_ATTEMPTS",
+        10,
+      ),
     },
     storage: {
       type: storageType,
