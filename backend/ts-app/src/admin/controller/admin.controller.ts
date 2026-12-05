@@ -140,6 +140,22 @@ export class AdminController {
     );
   }
 
+  /**
+   * 清理已投递且超过保留期的事件（默认 7 天）。
+   * 只删 PUBLISHED：PENDING 还在等投递、FAILED 是排障证据。
+   */
+  @Post("outbox/purge")
+  @ApiMessage("已投递事件已清理")
+  purgePublishedOutboxEvents(
+    @Query("olderThanDays") olderThanDays?: string,
+  ): Promise<number> {
+    return this.adminService.purgePublishedOutboxEvents(
+      olderThanDays == null || olderThanDays === ""
+        ? undefined
+        : Number(olderThanDays),
+    );
+  }
+
   /** 分页查审核任务，可按 status 过滤，按创建时间倒序。 */
   @Get("audit/tasks")
   getAuditTasks(

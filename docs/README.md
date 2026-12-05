@@ -82,7 +82,7 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 3. ✅ **行为归因**：`POST /api/v1/behavior/events`（必须登录，≤50 条/批）承接客户端直报的 click/dwell/share，按 `(user_id, event_id)` 幂等写入 `behavior_event` 并复核笔记可见性；like/collect/comment 继续走领域端点，由服务端在事务后产出。`backend/scripts/export_training_events.py` 按「不晚于互动且最近一次 CLIENT 曝光、窗口 ≤86400s」归因；没有曝光前置的互动按类型丢弃并计数，不进入正样本。run [47440201894](https://github.com/Yuanixx/04-----/actions/runs/47440201894) 验证 `samples=6/positives=4/labels=ctr,dwell,like,share`。
 4. ✅ **PIT 训练样本**：`events.jsonl`/`notes.jsonl`/`manifest.json` 逐字节确定，接 `pit_join.py` 生成只用曝光前特征的样本；CI 断言同时存在 view 负样本与归因正标签。
 5. ✅ **锁定模型制品**：`bundle_manifest.json` 记录逐文件 sha256、特征契约、数据指纹与 `bundle_sha256`；serving 启动重算，`REQUIRE_BUNDLE_MANIFEST=true` 时缺清单或任何不一致都拒绝加载，`/health` 暴露指纹供对账。run [47436199623](https://github.com/Yuanixx/04-----/actions/runs/47436199623) 验证了锁定、校验、篡改必失败与强校验启动。
-6. ✅ **完成发布门禁**：`promotion_gate.py`/`promote_model.py` 强制 shadow → canary → champion 逐级晋级，前置记录阶段与 `bundle_sha256` 必须一致；证据要求 `decision=promote`、五道门禁全过、样本量达标，`promote` 与门禁失败并存判为自相矛盾；审批人与工单必填，只有 `champion --apply` 才写 MLflow 证据标签并移动 alias。run [47437204893](https://github.com/Yuanixx/04-----/actions/runs/47437204893) 断言「未经证明的证据拿不到晋级记录、门禁冲突被拒、全通过可晋级」。真实线上 canary 分流与自动回滚仍未实现（属 V1 缺口）。
+6. ✅ **完成发布门禁**：`promotion_gate.py`/`promote_model.py` 强制 shadow → canary → champion 逐级晋级，前置记录阶段与 `bundle_sha256` 必须一致；证据要求 `decision=promote`、五道门禁全过、样本量达标，`promote` 与门禁失败并存判为自相矛盾；审批人与工单必填，只有 `champion --apply` 才写 MLflow 证据标签并移动 alias。run [47437204893](https://github.com/Yuanixx/04-----/actions/runs/47437204893) 断言「未经证明的证据拿不到晋级记录、门禁冲突被拒、全通过可晋级」。晋级后的止损也已落地：`ml/scripts/canary_rollback.py` 按 CTR 显著性、停留与点赞率判定劣化并把实验 `traffic` 置 0（等价于全部回 control），CI `search-es` 用真实 Redis + 后端分桶验证「候选桶存在 → 回滚 → 同一批用户全部回到 control → 管理端可读回原因」；仍缺的是把真实线上曝光/互动指标接入该判定（当前需外部导出指标快照）。
 
 完成标准：
 
@@ -103,7 +103,7 @@ RecBole、XGBoost、DCN-V2、SVD、Two-Tower、pgvector、Kafka 都只是实现�
 1. 用平台真实曝光和完整六目标样本替换 MovieLens/hash 基线。
 2. 建真实离线 ItemCF/用户与物料 embedding，并关联 DVC/MLflow 版本。
 3. Web 不再默认依赖 demo 假内容：`NEXT_PUBLIC_ENABLE_DEMO_CONTENT` 默认关闭，首页首屏、精选轮播、搜索发现位与本地搜索兜底都不再注入静态笔记（CI 的纯前端 e2e 显式开启该变量以断言布局）；Feed 游标翻页与 refresh token 已实现；Admin live E2E 已入库并在 CI `admin-live-smoke` 运行，可继续扩展到故障与安全矩阵。
-4. MinIO 上传/匿名回放已接入并在 `recall-two-tower` 做真实对象存储验收（run 47444490327）；缩略图/转码、恶意文件扫描、孤儿清理仍未实现。
+4. MinIO 上传/匿名回放已接入并在 `recall-two-tower` 做真实对象存储验收（run 47444490327）；孤儿清理已有 `backend/scripts/cleanup_media_orphans.py`（双向对账、默认 dry-run、24h 宽限期），缩略图/转码与恶意文件扫描仍未实现。
 5. 为 ES 索引对账接入周期调度与告警：`reconcile_es.py` 已可对账 missing/stale/orphan（默认 dry-run）；Kafka→ES 写入、坏事件死信、毒丸重放与停放已在 CI `search-es` 真实 broker 上验收（run 47451875079），事务性 outbox 的单测已覆盖、真实 broker 链路待下一次 `search-es` 复验；启用态查询由同一 job 覆盖。
 6. 增加第二个业务接入场景，证明推荐核心不依赖 Moment 内容模型。
 7. 许可与贡献口径已定：本项目不开源，不添加 `LICENSE`、安全说明与贡献指南；对外分发或授权由所有者单独出具文件，不再作为本仓库的交付项。

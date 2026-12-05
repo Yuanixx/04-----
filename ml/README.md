@@ -104,6 +104,13 @@ PostgreSQL 在线共现，因此离线作业未跑或 TTL 过期时召回不会�
 `experiment`/`variant`/`user_id` 与六目标标签列之一）。声明配比通过
 `--expected-share` 传入后才会做 SRM；只报数字不给结论，以避免小样本噪声被当成结论。
 
+`canary_rollback.py` 负责晋级之后的止损：读按桶聚合的曝光/CTR/停留/点赞率快照，
+样本不足输出 `hold`，CTR 相对下降超阈值且单侧 z 检验显著、或停留/点赞率超阈值输出
+`rollback`，`candidate` 更好时只输出 `keep`（绝不自动晋级）。`--apply` 才把 Redis
+实验 Hash 的 `traffic` 置 0 并写 `rec:ab:rollback_log` 审计；`traffic=0` 与后端
+`assignVariant` 的对照组分流语义完全等价，因此回滚即时生效且可恢复。默认 dry-run，
+退出码 3 表示「判定需回滚」，便于调度器区分。
+
 ## 本地 MLOps 闭环
 
 独立的 MLflow 3.14 + PostgreSQL + MinIO 栈位于

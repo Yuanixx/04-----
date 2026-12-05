@@ -20,6 +20,8 @@ export interface OutboxStats {
 
 /** 单次批量重投的默认上限：一次重投太多会把 relay 的单轮预算一次性打满。 */
 const DEFAULT_RETRY_LIMIT = 100;
+/** 已投递事件的默认保留天数：留够排障窗口，又不让表无限增长。 */
+const DEFAULT_PURGE_DAYS = 7;
 
 /**
  * outbox 的只读统计与受控重投。
@@ -83,6 +85,27 @@ export class AdminOutboxService {
           SELECT id FROM search_outbox WHERE status = 'FAILED' ORDER BY id LIMIT ?
         )`,
       [limit],
+    );
+  }
+
+  /**
+   * 清理已成功投递且超过保留期的事件，返回删除行数。
+   *
+   * outbox 是「提交即最终投递」的日志，不是事件归档：`PUBLISHED` 行只会占据表和索引。
+   * 只删 PUBLISHED —— `PENDING` 还在等投递、`FAILED` 是排障证据，两者都动不得。
+   * 保留期默认 7 天，足够覆盖「某个笔记为什么没进索引」的排查窗口。
+   */
+  async purgePublished(olderThanDays = DEFAULT_PURGE_DAYS): Promise<number> {
+    if (!Number.isInteger(olderThanDays) || olderThanDays < 1) {
+      throw BusinessException.badRequest(
+        "olderThanDays must be a positive integer",
+      );
+    }
+    return this.executor.update(
+      `DELETE FROM search_outbox
+        WHERE status = 'PUBLISHED'
+          AND published_at < NOW() - ?::interval`,
+      [`${olderThanDays} days`],
     );
   }
 }

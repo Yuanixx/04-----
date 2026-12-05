@@ -84,6 +84,39 @@ describe("AdminOutboxService", () => {
     expect(params).toEqual([100]);
   });
 
+  // 测试点：清理只删「已投递且超保留期」的行，PENDING/FAILED 一行都不能动。
+  // 预置：update 返回 42；步骤：purgePublished()；预期：SQL 带 status='PUBLISHED'
+  // 与保留期条件，参数为默认 7 天。
+  it("purges only published events older than the retention window", async () => {
+    const { executor, service } = createService();
+    (executor.update as ReturnType<typeof vi.fn>).mockResolvedValue(42);
+
+    const deleted = await service.purgePublished();
+
+    expect(deleted).toBe(42);
+    const [sql, params] = (executor.update as ReturnType<typeof vi.fn>).mock
+      .calls[0] as [string, unknown[]];
+    expect(sql).toContain("DELETE FROM search_outbox");
+    expect(sql).toContain("status = 'PUBLISHED'");
+    expect(sql).toContain("published_at < NOW()");
+    // FAILED 是排障证据、PENDING 还在等投递，SQL 里都不应出现。
+    expect(sql).not.toContain("'FAILED'");
+    expect(params).toEqual(["7 days"]);
+  });
+
+  // 测试点：保留期必须为正整数，否则 0/负数会把还没到期的行也删掉。
+  it("rejects a non-positive retention window", async () => {
+    const { executor, service } = createService();
+
+    await expect(service.purgePublished(0)).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+    });
+    await expect(service.purgePublished(-3)).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+    });
+    expect(executor.update).not.toHaveBeenCalled();
+  });
+
   // 测试点：非法 limit 必须在发 SQL 前被拒绝（0/负数会让 LIMIT 语义失控）。
   it("rejects a non-positive limit before touching the database", async () => {
     const { executor, service } = createService();

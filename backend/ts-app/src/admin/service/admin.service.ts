@@ -110,6 +110,11 @@ export class AdminService {
     return this.outboxService.retryFailed(limit);
   }
 
+  /** 转发：清理超过保留期的已投递事件，返回删除行数。 */
+  purgePublishedOutboxEvents(olderThanDays?: number): Promise<number> {
+    return this.outboxService.purgePublished(olderThanDays);
+  }
+
   /** 转发：分页读取审核任务，可按状态过滤（与笔记列表同款 "all" 哨兵约定）。 */
   getAuditTasks(
     page: number,

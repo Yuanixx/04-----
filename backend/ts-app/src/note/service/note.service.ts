@@ -8,6 +8,7 @@ import type { Insertable, Kysely } from "kysely";
 import type { Note as NoteTable } from "../../db/db.types";
 import { DB, Db } from "../../db/kysely";
 import { BusinessException } from "../../common/exceptions/business-exception";
+import { toErrorMessage } from "../../common/utils/errors";
 import { PageResult } from "../../common/dto/page-result";
 import { springPage, type SpringPage } from "../dto/spring-page";
 import { toNoteListItem, type NoteListItem } from "../dto/note-list-item";
@@ -269,7 +270,15 @@ export class NoteService {
     );
     // note_created 只带 noteId，消费者会回读数据库拿最新快照，因此它已覆盖建索引；
     // 这里补一条状态事件是为了把最终状态（可能是 AI 审核改写的）同步给行为域等下游。
-    await this.publishStatusChanged(ratified);
+    // 它是补充通知而非主写入：outbox 落库失败时只告警，不能让已成功的发布会返回 500——
+    // 那样用户重试就会重复发笔记，而索引本身仍会被 note_created 修正。
+    try {
+      await this.publishStatusChanged(ratified);
+    } catch (e) {
+      console.warn(
+        `[note] failed to enqueue status event for note ${ratified.id}: ${toErrorMessage(e)}`,
+      );
+    }
     return ratified;
   }
 
