@@ -1,0 +1,548 @@
+{
+  "schema": "feed-fusion-eval-v1",
+  "bundle": "E:\\datasets\\work\\tt-feat40-logq",
+  "dataset": {
+    "path": "E:\\datasets\\Qilin\\normalized\\recommendation-v1\\interactions.csv",
+    "rows": 1202542,
+    "users": 10297,
+    "items_full_catalog": 583208,
+    "positive_rows": 304836
+  },
+  "split": {
+    "val_ratio": 0.2,
+    "train_rows": 962032,
+    "validation_rows": 240510,
+    "positive_train_rows": 246336,
+    "positive_validation_rows": 58500,
+    "note": "time_based_split 严格时间边界，训练段 max(timestamp) < 验证段 min(timestamp)"
+  },
+  "protocol": {
+    "universe": "三通道物品词表并集：训练段 note_id 480619 个 ∪ bundle note_id 26860 个 = 480619 个",
+    "items_universe": 480619,
+    "items_bundle": 26860,
+    "items_itemcf_vocab": 480619,
+    "users_in_bundle": 7820,
+    "users_evaluated": 4564,
+    "cold_itemcf_users": 100,
+    "channel_top_k": 50,
+    "mean_truth_per_user": 11.4772,
+    "mean_retrievable_truth_per_user": 5.8039,
+    "unindexable_positive_rows": 25893,
+    "unindexable_positive_ratio": 0.442615,
+    "recall_ceiling": 0.557385
+  },
+  "candidates": {
+    "mean_pool_size": {
+      "hot": 50.0,
+      "vector": 45.5193,
+      "itemcf": 45.3992,
+      "union": 138.0221
+    },
+    "coverage_of_positive_denominator": {
+      "hot": 0.007483,
+      "vector": 0.004219,
+      "itemcf": 0.001241,
+      "union": 0.01176
+    },
+    "coverage_of_retrievable_truth": {
+      "hot": 0.014799,
+      "vector": 0.008343,
+      "itemcf": 0.002454,
+      "union": 0.023255
+    },
+    "mean_user_coverage": {
+      "hot": 0.007885,
+      "vector": 0.003974,
+      "itemcf": 0.001113,
+      "union": 0.011941
+    },
+    "note": "coverage_of_positive_denominator = 候选池命中的留出正例 / (可召回正例 + 不可召回正例)，即该池在任何排序下的 Recall 上限；coverage_of_retrievable_truth 只除以可召回正例，用于看池子本身的覆盖；mean_user_coverage 是「每用户命中比例再平均」，与 recall@K 同口径，可直接拿来当该池的 Recall 上限"
+  },
+  "params": {
+    "ks": [
+      10,
+      20,
+      50
+    ],
+    "val_ratio": 0.2,
+    "channel_top_k": 50,
+    "top_neighbors": 50,
+    "half_life_hours": 72.0,
+    "min_cooccur": 1,
+    "sequence_window": 20,
+    "rrf_k": 60,
+    "weight_grid": [
+      0.1,
+      0.3,
+      0.5,
+      1.0
+    ],
+    "hot_weight": 1.0
+  },
+  "fusion": {
+    "hot_only": {
+      "kind": "reference",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.0,
+        "itemcf": 0.0
+      },
+      "metrics": {
+        "recall@10": 0.002893,
+        "ndcg@10": 0.00484,
+        "recall@20": 0.004538,
+        "ndcg@20": 0.004849,
+        "recall@50": 0.007885,
+        "ndcg@50": 0.005808
+      },
+      "delta_vs_hot": {
+        "recall@10": 0.0,
+        "ndcg@10": 0.0,
+        "recall@20": 0.0,
+        "ndcg@20": 0.0,
+        "recall@50": 0.0,
+        "ndcg@50": 0.0
+      }
+    },
+    "union_hot_order": {
+      "kind": "control",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.0,
+        "itemcf": 0.0
+      },
+      "metrics": {
+        "recall@10": 0.002893,
+        "ndcg@10": 0.00484,
+        "recall@20": 0.004538,
+        "ndcg@20": 0.004849,
+        "recall@50": 0.007885,
+        "ndcg@50": 0.005808
+      },
+      "delta_vs_hot": {
+        "recall@10": 0.0,
+        "ndcg@10": 0.0,
+        "recall@20": 0.0,
+        "ndcg@20": 0.0,
+        "recall@50": 0.0,
+        "ndcg@50": 0.0
+      }
+    },
+    "rrf(k=60)": {
+      "kind": "rrf",
+      "weights": {
+        "hot": 1.0,
+        "vector": 1.0,
+        "itemcf": 1.0
+      },
+      "metrics": {
+        "recall@10": 0.002289,
+        "ndcg@10": 0.003332,
+        "recall@20": 0.003882,
+        "ndcg@20": 0.00358,
+        "recall@50": 0.006279,
+        "ndcg@50": 0.004201
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.000604,
+        "ndcg@10": -0.001508,
+        "recall@20": -0.000656,
+        "ndcg@20": -0.001269,
+        "recall@50": -0.001606,
+        "ndcg@50": -0.001607
+      }
+    },
+    "weighted(hot=1.0,vector=0.1,itemcf=0.1)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.1,
+        "itemcf": 0.1
+      },
+      "metrics": {
+        "recall@10": 0.00302,
+        "ndcg@10": 0.00498,
+        "recall@20": 0.004543,
+        "ndcg@20": 0.004862,
+        "recall@50": 0.007885,
+        "ndcg@50": 0.005805
+      },
+      "delta_vs_hot": {
+        "recall@10": 0.000127,
+        "ndcg@10": 0.00014,
+        "recall@20": 5e-06,
+        "ndcg@20": 1.3e-05,
+        "recall@50": 0.0,
+        "ndcg@50": -3e-06
+      }
+    },
+    "weighted(hot=1.0,vector=0.1,itemcf=0.3)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.1,
+        "itemcf": 0.3
+      },
+      "metrics": {
+        "recall@10": 0.00275,
+        "ndcg@10": 0.004579,
+        "recall@20": 0.003296,
+        "ndcg@20": 0.004103,
+        "recall@50": 0.005127,
+        "ndcg@50": 0.00449
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.000143,
+        "ndcg@10": -0.000261,
+        "recall@20": -0.001242,
+        "ndcg@20": -0.000746,
+        "recall@50": -0.002758,
+        "ndcg@50": -0.001318
+      }
+    },
+    "weighted(hot=1.0,vector=0.1,itemcf=0.5)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.1,
+        "itemcf": 0.5
+      },
+      "metrics": {
+        "recall@10": 0.001683,
+        "ndcg@10": 0.003253,
+        "recall@20": 0.002147,
+        "ndcg@20": 0.002962,
+        "recall@50": 0.003719,
+        "ndcg@50": 0.003355
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.00121,
+        "ndcg@10": -0.001587,
+        "recall@20": -0.002391,
+        "ndcg@20": -0.001887,
+        "recall@50": -0.004166,
+        "ndcg@50": -0.002453
+      }
+    },
+    "weighted(hot=1.0,vector=0.1,itemcf=1.0)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.1,
+        "itemcf": 1.0
+      },
+      "metrics": {
+        "recall@10": 0.001054,
+        "ndcg@10": 0.001943,
+        "recall@20": 0.001415,
+        "ndcg@20": 0.001847,
+        "recall@50": 0.002198,
+        "ndcg@50": 0.002077
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.001839,
+        "ndcg@10": -0.002897,
+        "recall@20": -0.003123,
+        "ndcg@20": -0.003002,
+        "recall@50": -0.005687,
+        "ndcg@50": -0.003731
+      }
+    },
+    "weighted(hot=1.0,vector=0.3,itemcf=0.1)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.3,
+        "itemcf": 0.1
+      },
+      "metrics": {
+        "recall@10": 0.00302,
+        "ndcg@10": 0.004836,
+        "recall@20": 0.003782,
+        "ndcg@20": 0.004477,
+        "recall@50": 0.006814,
+        "ndcg@50": 0.005316
+      },
+      "delta_vs_hot": {
+        "recall@10": 0.000127,
+        "ndcg@10": -4e-06,
+        "recall@20": -0.000756,
+        "ndcg@20": -0.000372,
+        "recall@50": -0.001071,
+        "ndcg@50": -0.000492
+      }
+    },
+    "weighted(hot=1.0,vector=0.3,itemcf=0.3)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.3,
+        "itemcf": 0.3
+      },
+      "metrics": {
+        "recall@10": 0.003006,
+        "ndcg@10": 0.004707,
+        "recall@20": 0.003379,
+        "ndcg@20": 0.004162,
+        "recall@50": 0.005038,
+        "ndcg@50": 0.004502
+      },
+      "delta_vs_hot": {
+        "recall@10": 0.000113,
+        "ndcg@10": -0.000133,
+        "recall@20": -0.001159,
+        "ndcg@20": -0.000687,
+        "recall@50": -0.002847,
+        "ndcg@50": -0.001306
+      }
+    },
+    "weighted(hot=1.0,vector=0.3,itemcf=0.5)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.3,
+        "itemcf": 0.5
+      },
+      "metrics": {
+        "recall@10": 0.001814,
+        "ndcg@10": 0.003498,
+        "recall@20": 0.002246,
+        "ndcg@20": 0.003102,
+        "recall@50": 0.003666,
+        "ndcg@50": 0.003447
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.001079,
+        "ndcg@10": -0.001342,
+        "recall@20": -0.002292,
+        "ndcg@20": -0.001747,
+        "recall@50": -0.004219,
+        "ndcg@50": -0.002361
+      }
+    },
+    "weighted(hot=1.0,vector=0.3,itemcf=1.0)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.3,
+        "itemcf": 1.0
+      },
+      "metrics": {
+        "recall@10": 0.001054,
+        "ndcg@10": 0.00194,
+        "recall@20": 0.001402,
+        "ndcg@20": 0.001838,
+        "recall@50": 0.00222,
+        "ndcg@50": 0.002086
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.001839,
+        "ndcg@10": -0.0029,
+        "recall@20": -0.003136,
+        "ndcg@20": -0.003011,
+        "recall@50": -0.005665,
+        "ndcg@50": -0.003722
+      }
+    },
+    "weighted(hot=1.0,vector=0.5,itemcf=0.1)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.5,
+        "itemcf": 0.1
+      },
+      "metrics": {
+        "recall@10": 0.002312,
+        "ndcg@10": 0.004231,
+        "recall@20": 0.00382,
+        "ndcg@20": 0.004169,
+        "recall@50": 0.005866,
+        "ndcg@50": 0.004706
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.000581,
+        "ndcg@10": -0.000609,
+        "recall@20": -0.000718,
+        "ndcg@20": -0.00068,
+        "recall@50": -0.002019,
+        "ndcg@50": -0.001102
+      }
+    },
+    "weighted(hot=1.0,vector=0.5,itemcf=0.3)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.5,
+        "itemcf": 0.3
+      },
+      "metrics": {
+        "recall@10": 0.002312,
+        "ndcg@10": 0.004231,
+        "recall@20": 0.003605,
+        "ndcg@20": 0.004104,
+        "recall@50": 0.005261,
+        "ndcg@50": 0.004439
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.000581,
+        "ndcg@10": -0.000609,
+        "recall@20": -0.000933,
+        "ndcg@20": -0.000745,
+        "recall@50": -0.002624,
+        "ndcg@50": -0.001369
+      }
+    },
+    "weighted(hot=1.0,vector=0.5,itemcf=0.5)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.5,
+        "itemcf": 0.5
+      },
+      "metrics": {
+        "recall@10": 0.001871,
+        "ndcg@10": 0.003725,
+        "recall@20": 0.00254,
+        "ndcg@20": 0.003405,
+        "recall@50": 0.004086,
+        "ndcg@50": 0.003756
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.001022,
+        "ndcg@10": -0.001115,
+        "recall@20": -0.001998,
+        "ndcg@20": -0.001444,
+        "recall@50": -0.003799,
+        "ndcg@50": -0.002052
+      }
+    },
+    "weighted(hot=1.0,vector=0.5,itemcf=1.0)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 0.5,
+        "itemcf": 1.0
+      },
+      "metrics": {
+        "recall@10": 0.001124,
+        "ndcg@10": 0.002047,
+        "recall@20": 0.001489,
+        "ndcg@20": 0.001944,
+        "recall@50": 0.002418,
+        "ndcg@50": 0.002209
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.001769,
+        "ndcg@10": -0.002793,
+        "recall@20": -0.003049,
+        "ndcg@20": -0.002905,
+        "recall@50": -0.005467,
+        "ndcg@50": -0.003599
+      }
+    },
+    "weighted(hot=1.0,vector=1.0,itemcf=0.1)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 1.0,
+        "itemcf": 0.1
+      },
+      "metrics": {
+        "recall@10": 0.001951,
+        "ndcg@10": 0.003383,
+        "recall@20": 0.00281,
+        "ndcg@20": 0.003281,
+        "recall@50": 0.004848,
+        "ndcg@50": 0.003827
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.000942,
+        "ndcg@10": -0.001457,
+        "recall@20": -0.001728,
+        "ndcg@20": -0.001568,
+        "recall@50": -0.003037,
+        "ndcg@50": -0.001981
+      }
+    },
+    "weighted(hot=1.0,vector=1.0,itemcf=0.3)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 1.0,
+        "itemcf": 0.3
+      },
+      "metrics": {
+        "recall@10": 0.001951,
+        "ndcg@10": 0.003383,
+        "recall@20": 0.002827,
+        "ndcg@20": 0.003291,
+        "recall@50": 0.004843,
+        "ndcg@50": 0.003829
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.000942,
+        "ndcg@10": -0.001457,
+        "recall@20": -0.001711,
+        "ndcg@20": -0.001558,
+        "recall@50": -0.003042,
+        "ndcg@50": -0.001979
+      }
+    },
+    "weighted(hot=1.0,vector=1.0,itemcf=0.5)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 1.0,
+        "itemcf": 0.5
+      },
+      "metrics": {
+        "recall@10": 0.001967,
+        "ndcg@10": 0.003399,
+        "recall@20": 0.002899,
+        "ndcg@20": 0.003297,
+        "recall@50": 0.004735,
+        "ndcg@50": 0.003756
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.000926,
+        "ndcg@10": -0.001441,
+        "recall@20": -0.001639,
+        "ndcg@20": -0.001552,
+        "recall@50": -0.00315,
+        "ndcg@50": -0.002052
+      }
+    },
+    "weighted(hot=1.0,vector=1.0,itemcf=1.0)": {
+      "kind": "weighted",
+      "weights": {
+        "hot": 1.0,
+        "vector": 1.0,
+        "itemcf": 1.0
+      },
+      "metrics": {
+        "recall@10": 0.001467,
+        "ndcg@10": 0.002629,
+        "recall@20": 0.002,
+        "ndcg@20": 0.002461,
+        "recall@50": 0.003054,
+        "ndcg@50": 0.002719
+      },
+      "delta_vs_hot": {
+        "recall@10": -0.001426,
+        "ndcg@10": -0.002211,
+        "recall@20": -0.002538,
+        "ndcg@20": -0.002388,
+        "recall@50": -0.004831,
+        "ndcg@50": -0.003089
+      }
+    }
+  },
+  "findings": [
+    "纯热度（权重全 0，只有 50 个热度候选）ndcg@10 0.00484 / recall@50 0.007885；该基数的用户集合（4564 个，含 ItemCF 冷用户）与词表（三通道并集）与单通道报告不同，绝对值和它们不能直接对表，只能在本报告内比差值",
+    "归一化加权的最优点是 weighted(hot=1.0,vector=0.1,itemcf=0.1)：ndcg@10 0.00498（相对热度 +0.000140）/ recall@50 0.007885（相对热度 +0.000000）",
+    "RRF 最好是 rrf(k=60)：ndcg@10 0.003332（相对热度 -0.001508）/ recall@50 0.006279（相对热度 -0.001606）",
+    "只扩池不重排（并集后仍按热度排序）：ndcg@10 0.00484（+0.000000）/ recall@50 0.007885（+0.000000）。与纯热度完全相同：热度通道已把 50 个候选位填满，并集多出来的候选全部落在截断线之后，所以 K≤50 的「覆盖增益」结构性为 0",
+    "候选池对留出正例的覆盖率（每用户命中比例平均，可直接当 Recall 上限）：热度 0.007885、双塔 0.003974、ItemCF 0.001113、并集 0.011941；并集每用户平均 138.0221 个候选。并集上限比热度高 +0.004056，但最优点实际只取到 0.007885",
+    "结论：融合不值得上线——最优点 weighted(hot=1.0,vector=0.1,itemcf=0.1) 的 recall@50 只有 0.007885（相对热度 +0.000000，等于没变），仅 ndcg@10 微增 +0.000140，属于热门候选内部重排而非覆盖增益；并集池上限 0.011941 高于热度池 0.007885，但热度通道已经填满 50 个候选位，新候选只能排在截断线之外。建议线上保持纯热度通道，双塔/ItemCF 不并进 Feed（若要保留，最多用作排序特征而非独立召回通道）"
+  ]
+}
