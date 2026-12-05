@@ -121,7 +121,8 @@ describe("SearchOutboxService", () => {
       retried: 1,
       failed: 0,
     });
-    const [sql, params] = (executor.update as ReturnType<typeof vi.fn>).mock
+    // markFailed 走 UPDATE ... RETURNING，因此断言落在 queryForObject 上。
+    const [sql, params] = (executor.queryForObject as ReturnType<typeof vi.fn>).mock
       .calls[0] as [string, unknown[]];
     // 改期而非发布：SQL 里不能出现 PUBLISHED 赋值。
     expect(sql).toContain("available_at = NOW()");
@@ -161,7 +162,7 @@ describe("SearchOutboxService", () => {
       retried: 0,
       failed: 1,
     });
-    const [sql] = (executor.update as ReturnType<typeof vi.fn>).mock
+    const [sql] = (executor.queryForObject as ReturnType<typeof vi.fn>).mock
       .calls[0] as [string, unknown[]];
     expect(sql).toContain("RETURNING status");
   });
