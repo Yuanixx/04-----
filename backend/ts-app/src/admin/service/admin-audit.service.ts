@@ -89,6 +89,9 @@ export class AdminAuditService {
       throw BusinessException.badRequest("Decision must be approve or reject");
     }
     const status = normalizedDecision === "approve" ? "APPROVED" : "REJECTED";
+    // 事务内只写库；事件收集到数组里，等提交成功后再发——消费者会回读数据库，
+    // 提交前发事件会让它读到旧状态并跳过/误删索引。
+    const statusEvents: Array<{ noteId: number; status: string }> = [];
     await this.executor.transaction(async (tx) => {
       const tasks = await tx.queryForList<Record<string, unknown>>(
         "SELECT target_type, target_id FROM audit_task WHERE id = ?",
@@ -112,13 +115,14 @@ export class AdminAuditService {
         throw BusinessException.notFound("Audit task not found");
       }
       if (task.target_type === "NOTE") {
-        await this.noteService.updateNoteStatusWithin(
-          tx,
-          toLong(task.target_id),
-          status,
-        );
+        const noteId = toLong(task.target_id);
+        await this.noteService.updateNoteStatusWithin(tx, noteId, status);
+        statusEvents.push({ noteId, status });
       }
     });
+    for (const event of statusEvents) {
+      await this.noteService.publishStatusChanged(event.noteId, event.status);
+    }
     console.info(
       `Audit task ${taskId} reviewed by ${reviewerId}: ${decision} - ${comment}`,
     );

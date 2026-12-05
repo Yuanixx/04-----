@@ -69,14 +69,17 @@ export class AdminNoteService {
     return { items: notes, total: total ?? 0, page, size };
   }
 
-  /** 在数据库事务中更新笔记状态，并按既有语义在提交前异步发送状态事件。 */
+  /** 在数据库事务中更新笔记状态，事务提交后再发状态事件。 */
   async updateNoteStatus(
     noteId: number,
     status: string | null | undefined,
   ): Promise<void> {
     // 先在事务外规范化并校验状态：非法输入直接 400，不浪费一次事务开启。
     const normalizedStatus = normalizeNoteStatus(status);
-    // 事务边界：UPDATE 与事件发布在同一回调内，任一步失败整体回滚。
+    // 事务边界只包住数据库写入：事件必须在提交之后发，否则消费者回读数据库
+    // 可能仍看到旧状态（APPROVED 事件读到 PENDING 会被当成“不该建索引”而跳过，
+    // 且该事件已 ack，索引就永久缺失）。KafkaPublisher 是 fire-and-forget，
+    // 本来也不会因为发布失败回滚事务，把发布移出事务不损失任何强一致语义。
     await this.executor.transaction(async (tx) => {
       // 状态落库同时刷新 updated_at，审核列表按时间排序才能体现最新动作。
       const updated = await tx.update(
@@ -87,15 +90,17 @@ export class AdminNoteService {
       if (updated === 0) {
         throw BusinessException.notFound("Note not found");
       }
-      // 既有语义：事件在事务提交前发出（fire-and-forget），
-      // 发布失败会连带回滚数据库写入，保证"有变更必有事件"的强关联。
-      await this.publishNoteStatusChanged(noteId, normalizedStatus);
     });
+    await this.publishStatusChanged(noteId, normalizedStatus);
     // 提交成功后才打运营日志，日志里的状态一定已持久化。
     console.info(`Note ${noteId} status updated to ${normalizedStatus}`);
   }
 
-  /** 在调用方提供的事务执行器内更新笔记状态（审核抢占的联动路径，与 claim 同一事务）。 */
+  /**
+   * 在调用方提供的事务执行器内更新笔记状态（审核抢占的联动路径，与 claim 同一事务）。
+   * 只写库不发事件：调用方必须在**自己的事务提交之后**调用 {@link publishStatusChanged}，
+   * 否则消费者可能读到未提交的旧状态。
+   */
   async updateNoteStatusWithin(
     executor: SqlExecutor,
     noteId: number,
@@ -112,19 +117,14 @@ export class AdminNoteService {
     if (updated === 0) {
       throw BusinessException.notFound("Note not found");
     }
-    // 事件发布沿用同一私有方法；Kafka 缺失时仅告警跳过，不破坏外层事务。
-    await this.publishNoteStatusChanged(noteId, normalizedStatus);
   }
 
   /**
-   * 发布 note_status_changed 状态事件。
+   * 发布 note_status_changed 状态事件；调用方必须保证数据库事务已提交。
    * Kafka 未装配（null）时仅告警跳过：事件缺失可由下游对账弥补，
-   * 但不能阻塞数据库事务提交——这是类注释所述可用性取舍的落点。
+   * 但不能阻塞已经提交的业务写入。
    */
-  private async publishNoteStatusChanged(
-    noteId: number,
-    status: string,
-  ): Promise<void> {
+  async publishStatusChanged(noteId: number, status: string): Promise<void> {
     if (this.kafkaPublisher == null) {
       console.warn(
         `KafkaTemplate unavailable, skipped note_status_changed event for note ${noteId}`,

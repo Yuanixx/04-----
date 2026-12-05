@@ -169,7 +169,7 @@ export class AdminService {
     return this.noteService.getNotes(page, size, status);
   }
 
-  /** 转发：变更笔记状态（事务内更新 + note_status_changed 事件）。 */
+  /** 转发：变更笔记状态（事务内更新，提交后发 note_status_changed 事件）。 */
   updateNoteStatus(
     noteId: number,
     status: string | null | undefined,
