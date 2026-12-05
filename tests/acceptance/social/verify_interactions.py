@@ -7,8 +7,8 @@
 这条最基本的链路一直没有端到端证据。本脚本补上这一段，并额外锁定两条容易回归的语义：
 
 - toggle 语义：同一用户重复调用是「取消」而不是「再点一次 +1」；
-- 计数口径：`/notes/:id` 的展示计数与 `/notes/:id/likes` 的事实计数必须一致，
-  否则会出现「详情显示 3 个赞、点赞列表只有 1 个人」这类可见 bug。
+- 计数口径：写接口返回的 count 必须与 `/notes/:id/likes`、`/notes/:id/favorites`
+  这类只读事实计数一致，否则会出现「接口说 3 个赞、事实表只有 1 行」这类可见 bug。
 
 运行前提：PostgreSQL 与后端已启动；脚本会用 `--dsn` 把自建笔记直接置为
 APPROVED+PUBLIC（避开管理端审核，聚焦社交链路）。
@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import urllib.error
 import urllib.request
 from typing import Any
@@ -31,6 +30,10 @@ from uuid import uuid4
 
 DEFAULT_API_BASE_URL = "http://localhost:8082"
 DEFAULT_DSN = "postgresql://recsys:recsys123@localhost:5432/recsys"
+# NestJS 对未显式声明 @HttpCode 的 POST 默认返回 201，本项目只有 register/notes/media
+# 显式写了 201，like/follow/favorites 是「默认 201」。把成功状态写死成 200 会让整条
+# 链路在 CI 里误红，因此统一用这个集合判断成功。
+POST_OK = (200, 201)
 
 
 def http_json(
@@ -66,30 +69,57 @@ def _unwrap(raw: bytes) -> Any:
     return parsed
 
 
-def register_and_login(api_base: str, prefix: str) -> tuple[int, str] | None:
-    """注册随机用户并登录，返回 (userId, token)；注册失败仅尝试登录已有账号。"""
+def register_and_login(
+    api_base: str, prefix: str
+) -> tuple[tuple[int, str] | None, dict[str, Any]]:
+    """注册随机用户并登录，返回 ((userId, token) | None, 诊断信息)。
+
+    诊断信息里保留每一步的 HTTP 状态与错误体：登录失败时如果只报 ``null``，
+    在 CI 里既分不清是注册被拒、口令校验失败还是响应结构变化，也无法判断
+    该改脚本还是改后端。409（邮箱已存在）按幂等处理，直接走登录。
+    """
     email = f"{prefix}-{uuid4().hex[:10]}@example.com"
     password = "social-pass-123"
-    status, _ = http_json(
+    diagnostics: dict[str, Any] = {"email": email}
+
+    status, body = http_json(
         f"{api_base}/api/v1/auth/register",
         method="POST",
         body={"nickname": prefix, "email": email, "password": password},
     )
-    if status not in (200, 201):
-        return None
+    diagnostics["registerStatus"] = status
+    if status not in (200, 201, 409):
+        diagnostics["registerError"] = body
+        return None, diagnostics
+
     status, payload = http_json(
         f"{api_base}/api/v1/auth/login",
         method="POST",
         body={"email": email, "password": password},
     )
-    if status != 200 or not isinstance(payload, dict):
-        return None
+    diagnostics["loginStatus"] = status
+    if status not in (200, 201) or not isinstance(payload, dict):
+        diagnostics["loginError"] = payload
+        return None, diagnostics
+
     token = payload.get("accessToken")
-    # AuthResponse 把用户投影放在 userId + profile，而不是嵌套 user 对象。
+    # AuthResponse 把用户投影放在 userId + profile，而不是嵌套 user 对象；
+    # 只从 userId 取会让投影结构调整变成整个验收失败，因此 profile.id 作为兜底。
     user_id = payload.get("userId")
-    if not isinstance(token, str) or not isinstance(user_id, int):
-        return None
-    return user_id, token
+    if not isinstance(user_id, int):
+        profile = payload.get("profile")
+        if isinstance(profile, dict):
+            user_id = profile.get("id")
+    if not isinstance(token, str) or not token:
+        diagnostics["loginError"] = "accessToken missing"
+        diagnostics["loginBody"] = payload
+        return None, diagnostics
+    if not isinstance(user_id, int):
+        diagnostics["loginError"] = "userId missing"
+        diagnostics["loginBody"] = payload
+        return None, diagnostics
+    diagnostics["userId"] = user_id
+    return (user_id, token), diagnostics
 
 
 def publish_note(api_base: str, token: str, title: str) -> int | None:
@@ -196,7 +226,7 @@ def verify_like(api_base: str, token: str, note_id: int, checker: Checker) -> No
     count = payload.get("count") if isinstance(payload, dict) else None
     # 首次点赞必须 liked=true 且计数为 1（脚本自建的笔记此前无人互动）。
     checker.record(
-        "like_once", status == 200 and liked is True and count == 1, {"status": status, "count": count}
+        "like_once", status in POST_OK and liked is True and count == 1, {"status": status, "count": count}
     )
 
     db_count = like_count(api_base, note_id)
@@ -212,7 +242,7 @@ def verify_like(api_base: str, token: str, note_id: int, checker: Checker) -> No
     # 第二次调用是「取消」，不是再加一次：这是 toggle 语义最容易回归的地方。
     checker.record(
         "like_toggle_off",
-        status == 200 and liked is False and count == 0,
+        status in POST_OK and liked is False and count == 0,
         {"status": status, "count": count},
     )
 
@@ -227,7 +257,7 @@ def verify_favorite(api_base: str, token: str, note_id: int, checker: Checker) -
     )
     favorited = payload.get("favorited") if isinstance(payload, dict) else None
     checker.record(
-        "favorite_on", status == 200 and favorited is True, {"status": status, "favorited": favorited}
+        "favorite_on", status in POST_OK and favorited is True, {"status": status, "favorited": favorited}
     )
 
     ids = {item.get("id") for item in list_favorites(api_base, token)}
@@ -297,7 +327,7 @@ def verify_follow(
     )
     checker.record(
         "follow_created",
-        status == 200 and fan_id in followers(api_base, author_id),
+        status in POST_OK and fan_id in followers(api_base, author_id),
         {"status": status, "followerIds": followers(api_base, author_id)[:10]},
     )
 
@@ -310,7 +340,7 @@ def verify_follow(
     )
     checker.record(
         "follow_toggled_off",
-        status == 200 and fan_id not in followers(api_base, author_id),
+        status in POST_OK and fan_id not in followers(api_base, author_id),
         {"status": status},
     )
 
@@ -331,11 +361,12 @@ def main() -> int:
     args = parser.parse_args()
 
     checker = Checker()
-    author = register_and_login(args.api_base_url, "social-author")
-    fan = register_and_login(args.api_base_url, "social-fan")
+    author, author_diag = register_and_login(args.api_base_url, "social-author")
+    fan, fan_diag = register_and_login(args.api_base_url, "social-fan")
     checker.record(
-        "users_registered", author is not None and fan is not None,
-        {"author": author[0] if author else None, "fan": fan[0] if fan else None},
+        "users_registered",
+        author is not None and fan is not None,
+        {"author": author_diag, "fan": fan_diag},
     )
     if author is None or fan is None:
         return checker.finish()
